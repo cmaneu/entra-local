@@ -3,6 +3,7 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/app.js';
+import type { CodeSender } from '../../src/identity/codeDelivery.js';
 import type { Config } from '../../src/config/schema.js';
 import { TMP_DIR, makeTestConfig } from './constants.js';
 import { testSigningKey } from './signingKeyFixture.js';
@@ -34,6 +35,8 @@ export interface TestAppOptions {
    * is byte-reproducible. Set `false` to exercise real key generation (criterion 1 bootstrap test).
    */
   seedSigningKey?: boolean;
+  /** Replace the verification-code sender (default: the simulated sender). */
+  codeSender?: CodeSender;
 }
 
 /**
@@ -50,10 +53,10 @@ export async function buildTestApp(
   const dbPath = join(TMP_DIR, `${randomUUID()}.db`);
   const config = mergeConfig(makeTestConfig(dbPath), overrides);
   const seedKey = options.seedSigningKey ?? true;
-  const app = await buildApp(
-    config,
-    seedKey ? { signingKey: testSigningKey(config.tenantId) } : {},
-  );
+  const app = await buildApp(config, {
+    ...(seedKey ? { signingKey: testSigningKey(config.tenantId) } : {}),
+    ...(options.codeSender ? { codeSender: options.codeSender } : {}),
+  });
 
   return {
     app,

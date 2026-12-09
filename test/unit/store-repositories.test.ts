@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { sha256 } from '../../src/store/hashing.js';
+import { hashPassword, sha256 } from '../../src/store/hashing.js';
 import { TEST_TENANT_ID } from '../helpers/constants.js';
 import { buildTestStore, FIXED_NOW, type TestStore } from '../helpers/buildTestStore.js';
 
@@ -51,6 +51,24 @@ describe('users repository CRUD (criterion 4 + 5)', () => {
     expect(users.delete(created.id)).toBe(true);
     expect(users.getById(created.id)).toBeUndefined();
     expect(users.delete(created.id)).toBe(false);
+  });
+
+  it('stores a pre-computed passwordHash as is, and it wins over password', () => {
+    const { users } = ctx.store;
+    const hash = hashPassword('Correct-Horse-1');
+    const created = users.create({
+      tenantId: TEST_TENANT_ID,
+      userPrincipalName: 'dave@entralocal.dev',
+      displayName: 'Dave',
+      password: 'ignored-plaintext',
+      passwordHash: hash,
+    });
+    const row = ctx.db
+      .prepare('SELECT password_hash FROM users WHERE id = ?')
+      .get(created.id) as Record<string, unknown>;
+    expect(row.password_hash).toBe(hash);
+    expect(users.verifyPassword(created.id, 'Correct-Horse-1')).toBe(true);
+    expect(users.verifyPassword(created.id, 'ignored-plaintext')).toBe(false);
   });
 });
 
@@ -229,6 +247,26 @@ describe('refresh tokens hashed + rotation (criterion 7)', () => {
     expect(refreshTokens.getByHash(sha256('plain-token-2'))?.revoked).toBe(true);
   });
 
+  it('revokeAllForUser revokes every live token of that user only', () => {
+    const { refreshTokens, users } = ctx.store;
+    const alice = users.getByUpn('alice@entralocal.dev')!;
+    const bob = users.getByUpn('bob@entralocal.dev')!;
+    const base = {
+      appId: 'cccccccc-0000-0000-0000-000000000001',
+      scopes: 'openid',
+      expiresAt: FIXED_NOW + 86400,
+    };
+    refreshTokens.insert({ ...base, userId: alice.id, token: 'all-a1' });
+    refreshTokens.insert({ ...base, userId: alice.id, token: 'all-a2' });
+    refreshTokens.insert({ ...base, userId: bob.id, token: 'all-b1' });
+    refreshTokens.revoke(sha256('all-a2'));
+
+    expect(refreshTokens.revokeAllForUser(alice.id)).toBe(1);
+    expect(refreshTokens.getByHash(sha256('all-a1'))?.revoked).toBe(true);
+    expect(refreshTokens.getByHash(sha256('all-b1'))?.revoked).toBe(false);
+    expect(refreshTokens.revokeAllForUser(alice.id)).toBe(0);
+  });
+
   it('revokeFamily revokes the whole rotation chain (ancestors + descendants) but not siblings', () => {
     const { refreshTokens } = ctx.store;
     const alice = ctx.store.users.getByUpn('alice@entralocal.dev')!;
@@ -328,5 +366,19 @@ describe('sessions repository (criterion 4)', () => {
     expect(sessions.deleteExpired(FIXED_NOW)).toBe(1);
     expect(sessions.delete(s.id)).toBe(true);
     expect(sessions.get(s.id)).toBeUndefined();
+  });
+
+  it('deleteForUser removes only the given user sessions', () => {
+    const { sessions, users } = ctx.store;
+    const alice = users.getByUpn('alice@entralocal.dev')!;
+    const bob = users.getByUpn('bob@entralocal.dev')!;
+    const a1 = sessions.create({ userId: alice.id, expiresAt: FIXED_NOW + 60 });
+    const a2 = sessions.create({ userId: alice.id, expiresAt: FIXED_NOW + 60 });
+    const b1 = sessions.create({ userId: bob.id, expiresAt: FIXED_NOW + 60 });
+    expect(sessions.deleteForUser(alice.id)).toBe(2);
+    expect(sessions.get(a1.id)).toBeUndefined();
+    expect(sessions.get(a2.id)).toBeUndefined();
+    expect(sessions.get(b1.id)?.userId).toBe(bob.id);
+    expect(sessions.deleteForUser(alice.id)).toBe(0);
   });
 });

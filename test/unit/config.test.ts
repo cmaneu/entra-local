@@ -40,6 +40,11 @@ describe('loadConfig — defaults & shape (criterion 2)', () => {
     expect(config.tls.enabled).toBe(true);
     expect(config.tls.certDir).toBe(DEFAULTS.tlsCertDir);
     expect(config.requirePassword).toBe(false);
+    expect(config.selfServiceSignUp).toBe(false);
+    expect(config.passwordReset).toBe(false);
+    expect(config.logoutRedirect).toBe(false);
+    expect(config.nativeAuth).toBe(false);
+    expect(config.graphWrites).toBe(false);
     expect(config.tokenLifetimes).toEqual({
       authCode: 300,
       idToken: 3600,
@@ -206,6 +211,42 @@ describe('loadConfig — precedence env > file > defaults (criterion 3)', () => 
     expect(config.port).toBe(7000);
   });
 
+  it('reads SELF_SERVICE_SIGNUP from env and selfServiceSignUp from the config file', () => {
+    expect(loadConfig(baseEnv({ SELF_SERVICE_SIGNUP: 'true' })).selfServiceSignUp).toBe(true);
+    const file = writeConfigFile({ selfServiceSignUp: true });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).selfServiceSignUp).toBe(true);
+    expect(
+      loadConfig(baseEnv({ CONFIG_FILE: file, SELF_SERVICE_SIGNUP: 'false' })).selfServiceSignUp,
+    ).toBe(false);
+  });
+
+  it('reads PASSWORD_RESET from env and passwordReset from the config file', () => {
+    expect(loadConfig(baseEnv({ PASSWORD_RESET: 'true' })).passwordReset).toBe(true);
+    const file = writeConfigFile({ passwordReset: true });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).passwordReset).toBe(true);
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file, PASSWORD_RESET: 'false' })).passwordReset).toBe(
+      false,
+    );
+  });
+
+  it('loads logoutRedirect=true from LOGOUT_REDIRECT env and from the config file', () => {
+    expect(loadConfig(baseEnv({ LOGOUT_REDIRECT: 'true' })).logoutRedirect).toBe(true);
+    const file = writeConfigFile({ logoutRedirect: true });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).logoutRedirect).toBe(true);
+  });
+
+  it('loads nativeAuth=true from NATIVE_AUTH env and from the config file', () => {
+    expect(loadConfig(baseEnv({ NATIVE_AUTH: 'true' })).nativeAuth).toBe(true);
+    const file = writeConfigFile({ nativeAuth: true });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).nativeAuth).toBe(true);
+  });
+
+  it('loads graphWrites=true from GRAPH_WRITES env and from the config file', () => {
+    expect(loadConfig(baseEnv({ GRAPH_WRITES: 'true' })).graphWrites).toBe(true);
+    const file = writeConfigFile({ graphWrites: true });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).graphWrites).toBe(true);
+  });
+
   it('absent config file is not an error', () => {
     expect(() => loadConfig(baseEnv())).not.toThrow();
   });
@@ -219,5 +260,106 @@ describe('loadConfig — precedence env > file > defaults (criterion 3)', () => 
     expect(config.tls.enabled).toBe(false);
     expect(config.tls.certDir).toBe('./custom/tls');
     expect(config.tokenLifetimes.accessToken).toBe(1200);
+  });
+});
+
+describe('loadConfig — OTP send callout', () => {
+  const URL_ = 'http://127.0.0.1:5000/email/otp/callback?x=1';
+  const on = (extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+    baseEnv({
+      OTP_SEND_CALLOUT_URL: URL_,
+      OTP_SEND_CALLOUT_RESOURCE: 'api://otp-receiver',
+      ...extra,
+    });
+  const keysOf = (env: NodeJS.ProcessEnv): string[] => {
+    try {
+      loadConfig(env);
+    } catch (err) {
+      return (err as ConfigError).issues.map((i) => i.key);
+    }
+    return [];
+  };
+
+  it('is off by default', () => {
+    expect(loadConfig(baseEnv()).otpSendCallout).toBeUndefined();
+  });
+
+  it('treats an empty URL as unset, even without a resource', () => {
+    expect(loadConfig(baseEnv({ OTP_SEND_CALLOUT_URL: '' })).otpSendCallout).toBeUndefined();
+  });
+
+  it('applies the defaults (2000 ms, 1 retry)', () => {
+    expect(loadConfig(on()).otpSendCallout).toEqual({
+      url: URL_,
+      resource: 'api://otp-receiver',
+      timeoutMs: DEFAULTS.otpSendCalloutTimeoutMs,
+      maxRetries: DEFAULTS.otpSendCalloutMaxRetries,
+    });
+    expect(DEFAULTS.otpSendCalloutTimeoutMs).toBe(2000);
+    expect(DEFAULTS.otpSendCalloutMaxRetries).toBe(1);
+  });
+
+  it('requires the resource with the URL, naming OTP_SEND_CALLOUT_RESOURCE', () => {
+    expect(keysOf(baseEnv({ OTP_SEND_CALLOUT_URL: URL_ }))).toContain('OTP_SEND_CALLOUT_RESOURCE');
+  });
+
+  it('treats an empty resource as unset: fine without a URL, required with one', () => {
+    expect(loadConfig(baseEnv({ OTP_SEND_CALLOUT_RESOURCE: '' })).otpSendCallout).toBeUndefined();
+    expect(keysOf(on({ OTP_SEND_CALLOUT_RESOURCE: '' }))).toContain('OTP_SEND_CALLOUT_RESOURCE');
+  });
+
+  it('ignores the resource without the URL', () => {
+    const config = loadConfig(baseEnv({ OTP_SEND_CALLOUT_RESOURCE: 'api://x' }));
+    expect(config.otpSendCallout).toBeUndefined();
+  });
+
+  it('rejects a non-http URL', () => {
+    expect(keysOf(on({ OTP_SEND_CALLOUT_URL: 'ftp://host/x' }))).toContain('OTP_SEND_CALLOUT_URL');
+    expect(keysOf(on({ OTP_SEND_CALLOUT_URL: 'not a url' }))).toContain('OTP_SEND_CALLOUT_URL');
+  });
+
+  it('keeps the timeout in 200-2000 and the retries in 0-1', () => {
+    expect(keysOf(on({ OTP_SEND_CALLOUT_TIMEOUT_MS: '199' }))).toContain(
+      'OTP_SEND_CALLOUT_TIMEOUT_MS',
+    );
+    expect(keysOf(on({ OTP_SEND_CALLOUT_TIMEOUT_MS: '2001' }))).toContain(
+      'OTP_SEND_CALLOUT_TIMEOUT_MS',
+    );
+    expect(keysOf(on({ OTP_SEND_CALLOUT_MAX_RETRIES: '2' }))).toContain(
+      'OTP_SEND_CALLOUT_MAX_RETRIES',
+    );
+    const ok = loadConfig(
+      on({ OTP_SEND_CALLOUT_TIMEOUT_MS: '200', OTP_SEND_CALLOUT_MAX_RETRIES: '0' }),
+    );
+    expect(ok.otpSendCallout).toMatchObject({ timeoutMs: 200, maxRetries: 0 });
+  });
+
+  it('reads the nested config-file keys; env wins over the file', () => {
+    const file = writeConfigFile({
+      otpSendCallout: {
+        url: 'http://127.0.0.1:6000/cb',
+        resource: 'api://from-file',
+        timeoutMs: 500,
+        maxRetries: 0,
+      },
+    });
+    expect(loadConfig(baseEnv({ CONFIG_FILE: file })).otpSendCallout).toEqual({
+      url: 'http://127.0.0.1:6000/cb',
+      resource: 'api://from-file',
+      timeoutMs: 500,
+      maxRetries: 0,
+    });
+    const overridden = loadConfig(
+      baseEnv({
+        CONFIG_FILE: file,
+        OTP_SEND_CALLOUT_URL: 'http://127.0.0.1:7000/cb',
+        OTP_SEND_CALLOUT_TIMEOUT_MS: '900',
+      }),
+    );
+    expect(overridden.otpSendCallout).toMatchObject({
+      url: 'http://127.0.0.1:7000/cb',
+      timeoutMs: 900,
+      resource: 'api://from-file',
+    });
   });
 });

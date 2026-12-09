@@ -74,7 +74,7 @@ export function registerUserRoutes(app: FastifyInstance): void {
   app.delete(
     '/api/users/:id',
     (request: FastifyRequest<{ Params: IdParams }>, reply: FastifyReply) => {
-      const removed = store.users.delete(request.params.id);
+      const removed = store.deleteUserCascade(request.params.id);
       if (!removed) throw notFound(`No user with id '${request.params.id}'.`);
       void reply.code(204);
       return null;

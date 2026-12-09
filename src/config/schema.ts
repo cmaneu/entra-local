@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ResolvedDirectory } from './directoryFile.js';
 
 /** RFC 4122 GUID (any version), case-insensitive. */
 export const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,6 +52,12 @@ function splitList(v: unknown): unknown {
 }
 
 const zBool = z.preprocess(coerceBool, z.boolean());
+/** A custom authentication extension callout URL: absolute, `http:` or `https:`. */
+const zCalloutUrl = z
+  .string()
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), 'must be an http: or https: URL')
+  .optional();
 const zInt = (min: number, max?: number) => {
   let schema = z.number().int().min(min);
   if (max !== undefined) schema = schema.max(max);
@@ -81,7 +88,28 @@ export const RawConfigSchema = z
     tlsKeyPath: z.string().min(1).optional(),
     tlsCertDir: z.string().min(1),
     requirePassword: zBool,
+    selfServiceSignUp: zBool,
+    passwordReset: zBool,
+    logoutRedirect: zBool,
+    nativeAuth: zBool,
+    graphWrites: zBool,
     seedOnStart: zBool.optional(),
+    seedFile: z.string().min(1).optional(),
+    otpSendCalloutUrl: zCalloutUrl,
+    otpSendCalloutResource: z.string().min(1).optional(),
+    otpSendCalloutTimeoutMs: zInt(200, 2000),
+    otpSendCalloutMaxRetries: zInt(0, 1),
+    tokenIssuanceCalloutUrl: zCalloutUrl,
+    tokenIssuanceCalloutResource: z.string().min(1).optional(),
+    tokenIssuanceCalloutTimeoutMs: zInt(200, 2000),
+    tokenIssuanceCalloutMaxRetries: zInt(0, 1),
+    tokenIssuanceCalloutAppIds: z.preprocess(splitList, z.array(z.string().min(1))),
+    attributeCollectionStartUrl: zCalloutUrl,
+    attributeCollectionSubmitUrl: zCalloutUrl,
+    attributeCollectionCalloutResource: z.string().min(1).optional(),
+    attributeCollectionCalloutTimeoutMs: zInt(200, 2000),
+    attributeCollectionCalloutMaxRetries: zInt(0, 1),
+    attributeCollectionCalloutAppIds: z.preprocess(splitList, z.array(z.string().min(1))),
     tokenLifetimeAuthCode: zInt(1),
     tokenLifetimeId: zInt(1),
     tokenLifetimeAccess: zInt(1),
@@ -95,6 +123,31 @@ export const RawConfigSchema = z
     nodeEnv: z.enum(NODE_ENVS),
   })
   .superRefine((v, ctx) => {
+    const callouts = [
+      ['OTP_SEND_CALLOUT_URL', v.otpSendCalloutUrl, 'otpSendCalloutResource'],
+      ['TOKEN_ISSUANCE_CALLOUT_URL', v.tokenIssuanceCalloutUrl, 'tokenIssuanceCalloutResource'],
+    ] as const;
+    for (const [urlEnv, url, resourceKey] of callouts) {
+      if (url !== undefined && v[resourceKey] === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [resourceKey],
+          message: `required when ${urlEnv} is set (app id or app id URI of the receiver)`,
+        });
+      }
+    }
+    if (
+      (v.attributeCollectionStartUrl !== undefined ||
+        v.attributeCollectionSubmitUrl !== undefined) &&
+      v.attributeCollectionCalloutResource === undefined
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['attributeCollectionCalloutResource'],
+        message:
+          'required when ATTRIBUTE_COLLECTION_START_URL or ATTRIBUTE_COLLECTION_SUBMIT_URL is set (app id or app id URI of the receiver)',
+      });
+    }
     const hasCert = v.tlsCertPath !== undefined;
     const hasKey = v.tlsKeyPath !== undefined;
     if (hasCert !== hasKey) {
@@ -111,6 +164,15 @@ export type RawConfig = z.infer<typeof RawConfigSchema>;
 
 export type LogLevel = (typeof LOG_LEVELS)[number];
 export type NodeEnv = (typeof NODE_ENVS)[number];
+
+/** The settings every custom authentication extension callout has. */
+export interface CalloutEndpoint {
+  readonly url: string;
+  /** App id (GUID) or app id URI of the receiver's app registration (the token audience). */
+  readonly resource: string;
+  readonly timeoutMs: number;
+  readonly maxRetries: number;
+}
 
 /** The validated, frozen configuration consumed by the whole app via `app.config`. */
 export interface Config {
@@ -147,7 +209,41 @@ export interface Config {
     readonly certDir: string;
   };
   readonly requirePassword: boolean;
+  /** Offer self-service sign-up (`prompt=create`, "No account? Create one") on the sign-in page. */
+  readonly selfServiceSignUp: boolean;
+  /** Offer "Forgot password?" (simulated e-mail code + new password); needs `requirePassword`. */
+  readonly passwordReset: boolean;
+  /** When true, /logout 302-redirects to a validated `post_logout_redirect_uri` (default false). */
+  readonly logoutRedirect: boolean;
+  /** Entra External ID native authentication API (/initiate, /challenge, password and oob grants); default false. */
+  readonly nativeAuth: boolean;
+  /** Microsoft Graph user writes (POST/PATCH/DELETE users, revokeSignInSessions, `$batch`); default false. */
+  readonly graphWrites: boolean;
   readonly seedOnStart?: boolean;
+  /** Absolute path of the declarative directory file (`SEED_FILE`), when configured. */
+  readonly seedFile?: string;
+  /** The validated, normalized directory file (present iff `seedFile` is set). */
+  readonly directory?: ResolvedDirectory;
+  /** OnOtpSend custom authentication extension callout; present iff `OTP_SEND_CALLOUT_URL` is set. */
+  readonly otpSendCallout?: CalloutEndpoint;
+  /**
+   * OnTokenIssuanceStart custom claims provider callout; present iff `TOKEN_ISSUANCE_CALLOUT_URL`
+   * is set.
+   */
+  readonly tokenIssuanceCallout?: CalloutEndpoint & {
+    /** Client app ids the callout applies to (case-insensitive); empty means every app. */
+    readonly appIds: readonly string[];
+  };
+  /**
+   * OnAttributeCollectionStart / OnAttributeCollectionSubmit callouts of the sign-up; present iff
+   * `ATTRIBUTE_COLLECTION_START_URL` or `ATTRIBUTE_COLLECTION_SUBMIT_URL` is set.
+   */
+  readonly attributeCollectionCallout?: {
+    readonly start?: CalloutEndpoint;
+    readonly submit?: CalloutEndpoint;
+    /** Client app ids the callouts apply to (case-insensitive); empty means every app. */
+    readonly appIds: readonly string[];
+  };
   readonly tokenLifetimes: {
     readonly authCode: number;
     readonly idToken: number;
@@ -165,7 +261,7 @@ export interface Config {
 }
 
 /** Assemble + freeze the public Config from a validated raw config, deriving issuer/origins. */
-export function assembleConfig(raw: RawConfig): Config {
+export function assembleConfig(raw: RawConfig, directory?: ResolvedDirectory): Config {
   const scheme: 'https' | 'http' = raw.tlsEnabled ? 'https' : 'http';
 
   // Per-surface origin precedence: explicit per-surface override > legacy PUBLIC_ORIGIN
@@ -202,7 +298,64 @@ export function assembleConfig(raw: RawConfig): Config {
       certDir: raw.tlsCertDir,
     }),
     requirePassword: raw.requirePassword,
+    selfServiceSignUp: raw.selfServiceSignUp,
+    passwordReset: raw.passwordReset,
+    logoutRedirect: raw.logoutRedirect,
+    nativeAuth: raw.nativeAuth,
+    graphWrites: raw.graphWrites,
     ...(raw.seedOnStart !== undefined ? { seedOnStart: raw.seedOnStart } : {}),
+    ...(raw.seedFile !== undefined ? { seedFile: raw.seedFile } : {}),
+    ...(directory !== undefined ? { directory } : {}),
+    ...(raw.otpSendCalloutUrl !== undefined && raw.otpSendCalloutResource !== undefined
+      ? {
+          otpSendCallout: Object.freeze({
+            url: raw.otpSendCalloutUrl,
+            resource: raw.otpSendCalloutResource,
+            timeoutMs: raw.otpSendCalloutTimeoutMs,
+            maxRetries: raw.otpSendCalloutMaxRetries,
+          }),
+        }
+      : {}),
+    ...(raw.tokenIssuanceCalloutUrl !== undefined && raw.tokenIssuanceCalloutResource !== undefined
+      ? {
+          tokenIssuanceCallout: Object.freeze({
+            url: raw.tokenIssuanceCalloutUrl,
+            resource: raw.tokenIssuanceCalloutResource,
+            timeoutMs: raw.tokenIssuanceCalloutTimeoutMs,
+            maxRetries: raw.tokenIssuanceCalloutMaxRetries,
+            appIds: Object.freeze([...raw.tokenIssuanceCalloutAppIds]),
+          }),
+        }
+      : {}),
+    ...(raw.attributeCollectionCalloutResource !== undefined &&
+    (raw.attributeCollectionStartUrl !== undefined ||
+      raw.attributeCollectionSubmitUrl !== undefined)
+      ? {
+          attributeCollectionCallout: Object.freeze({
+            ...(raw.attributeCollectionStartUrl !== undefined
+              ? {
+                  start: Object.freeze({
+                    url: raw.attributeCollectionStartUrl,
+                    resource: raw.attributeCollectionCalloutResource,
+                    timeoutMs: raw.attributeCollectionCalloutTimeoutMs,
+                    maxRetries: raw.attributeCollectionCalloutMaxRetries,
+                  }),
+                }
+              : {}),
+            ...(raw.attributeCollectionSubmitUrl !== undefined
+              ? {
+                  submit: Object.freeze({
+                    url: raw.attributeCollectionSubmitUrl,
+                    resource: raw.attributeCollectionCalloutResource,
+                    timeoutMs: raw.attributeCollectionCalloutTimeoutMs,
+                    maxRetries: raw.attributeCollectionCalloutMaxRetries,
+                  }),
+                }
+              : {}),
+            appIds: Object.freeze([...raw.attributeCollectionCalloutAppIds]),
+          }),
+        }
+      : {}),
     tokenLifetimes: Object.freeze({
       authCode: raw.tokenLifetimeAuthCode,
       idToken: raw.tokenLifetimeId,

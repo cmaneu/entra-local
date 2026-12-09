@@ -314,9 +314,22 @@ describe('audience resolution (criterion 6)', () => {
     expect(await audFor(ctx, GRAPH_DEFAULT)).toBe(GRAPH);
   });
 
-  it('resolves api://<appId>/.default to aud=api://<appId> (the URI string)', async () => {
+  it('resolves api://<appId>/.default to aud=api://<appId> by default (the requested resource)', async () => {
     ctx = await buildTestApp();
     expect(await audFor(ctx, DAEMON_DEFAULT)).toBe(DAEMON_URI);
+  });
+
+  it('gives the appId GUID once the resource app requests access-token version 2', async () => {
+    ctx = await buildTestApp();
+    ctx.app.store.apps.update(DAEMON, { requestedAccessTokenVersion: 2 });
+    expect(await audFor(ctx, DAEMON_DEFAULT)).toBe(DAEMON);
+  });
+
+  it('gives the appId GUID in an External ID (ciamlogin.com issuer) tenant', async () => {
+    ctx = await buildTestApp({
+      issuer: `https://contoso.ciamlogin.com/${TEST_TENANT_ID}/v2.0`,
+    });
+    expect(await audFor(ctx, DAEMON_DEFAULT)).toBe(DAEMON);
   });
 
   it('resolves bare <appId GUID>/.default to aud=<appId>', async () => {

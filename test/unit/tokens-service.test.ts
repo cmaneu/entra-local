@@ -4,7 +4,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Config } from '../../src/config/schema.js';
 import { SEED } from '../../src/store/seed.js';
 import type { AppRegistration, User } from '../../src/store/types.js';
-import { pairwiseSub } from '../../src/tokens/claims.js';
+import {
+  AUTHENTICATION_EVENTS_APP_ID,
+  pairwiseSub,
+  servicePrincipalObjectId,
+} from '../../src/tokens/claims.js';
 import { createSigningService, type SigningService } from '../../src/tokens/keys.js';
 import { buildClientInfo } from '../../src/tokens/response.js';
 import { createTokenService, type TokenService } from '../../src/tokens/service.js';
@@ -693,5 +697,68 @@ describe('token service — clock injection reproducibility (criterion 11)', () 
     const claims = decodeJwt(first.access_token);
     expect(claims.iat).toBe(BASE_NOW);
     expect(claims.exp).toBe(BASE_NOW + 3600);
+  });
+});
+
+describe('token service — custom authentication extension token', () => {
+  const AUDIENCE = SEED.appDaemonId;
+  const EVENTS_APP_ID = '99045fe1-7639-4a75-9d4a-577b6ca3810f';
+  let fx: Fixture;
+  beforeEach(() => {
+    fx = makeFixture();
+  });
+  afterEach(() => fx.close());
+
+  it('verifies against the JWKS and carries exactly the documented claims', async () => {
+    const token = await fx.service.mintCustomExtensionToken({ audience: AUDIENCE });
+    const { payload, protectedHeader } = await jwtVerify(token, fx.jwks, {
+      issuer: fx.config.issuer,
+      audience: AUDIENCE,
+      clockTolerance: 0,
+      currentDate: new Date(BASE_NOW * 1000),
+    });
+    expect(protectedHeader).toMatchObject({ alg: 'RS256', typ: 'JWT' });
+    expect(protectedHeader.kid).toBeTruthy();
+    const oid = servicePrincipalObjectId(TEST_TENANT_ID, EVENTS_APP_ID);
+    expect(payload).toEqual({
+      iss: fx.config.issuer,
+      sub: oid,
+      oid,
+      aud: AUDIENCE,
+      tid: TEST_TENANT_ID,
+      azp: EVENTS_APP_ID,
+      appid: EVENTS_APP_ID,
+      ver: '2.0',
+      iat: BASE_NOW,
+      nbf: BASE_NOW,
+      exp: BASE_NOW + 3600,
+    });
+    expect(AUTHENTICATION_EVENTS_APP_ID).toBe(EVENTS_APP_ID);
+    expect(payload).not.toHaveProperty('roles');
+    expect(payload).not.toHaveProperty('scp');
+  });
+
+  it('uses the ISSUER override as iss', async () => {
+    const issuer = `https://example-tenant.ciamlogin.test/${TEST_TENANT_ID}/v2.0`;
+    const ciam = makeFixture({ issuer });
+    try {
+      const token = await ciam.service.mintCustomExtensionToken({ audience: AUDIENCE });
+      await jwtVerify(token, ciam.jwks, {
+        issuer,
+        audience: AUDIENCE,
+        currentDate: new Date(BASE_NOW * 1000),
+      });
+    } finally {
+      ciam.close();
+    }
+  });
+
+  it('derives a stable, case-insensitive service-principal object id', () => {
+    const a = servicePrincipalObjectId(TEST_TENANT_ID, EVENTS_APP_ID);
+    expect(
+      servicePrincipalObjectId(TEST_TENANT_ID.toUpperCase(), EVENTS_APP_ID.toUpperCase()),
+    ).toBe(a);
+    expect(servicePrincipalObjectId(TEST_TENANT_ID, AUDIENCE)).not.toBe(a);
+    expect(a).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 });

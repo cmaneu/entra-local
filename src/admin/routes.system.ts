@@ -1,11 +1,22 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { DirectoryConflictError } from '../store/directory.js';
 import { readCertificateInfo } from '../tls/cert.js';
 import { appVersion } from '../version.js';
-import { notFound } from './errors.js';
+import { conflict, notFound } from './errors.js';
 import { resetSchema, seedSchema } from './schemas.js';
 
 /** Filename browsers/clients save the downloaded dev cert as. */
 const CERT_FILE_NAME = 'entra-local-ca.crt';
+
+/** Map a directory-file clash with a non-file row to the admin 409 `conflict` envelope. */
+function withDirectoryConflict(fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof DirectoryConflictError) throw conflict(err.message);
+    throw err;
+  }
+}
 
 /** Register `/admin/api/{seed,reset,health,certificate}` routes on the admin (sub-)instance. */
 export function registerSystemRoutes(app: FastifyInstance): void {
@@ -14,16 +25,19 @@ export function registerSystemRoutes(app: FastifyInstance): void {
   app.post('/api/seed', (request: FastifyRequest) => {
     const { force } = seedSchema.parse(request.body ?? {});
     const hasTenant = store.tenants.getDefault() !== undefined;
-    if (!force && hasTenant) {
+    // With a directory file configured the file is always re-applied (it is idempotent).
+    if (!force && hasTenant && !config.directory) {
       return { seeded: false };
     }
-    store.seed(); // idempotent skip-existing (INSERT OR IGNORE); never deletes
+    // Built-in part is idempotent skip-existing (INSERT OR IGNORE); the directory file part
+    // reconciles declared entities and prunes ones removed from the file.
+    withDirectoryConflict(() => store.seed());
     return { seeded: true };
   });
 
   app.post('/api/reset', (request: FastifyRequest) => {
     const { reseed, resetKeys } = resetSchema.parse(request.body ?? {});
-    store.reset({ reseed, resetKeys });
+    withDirectoryConflict(() => store.reset({ reseed, resetKeys }));
     return { reset: true, reseeded: reseed };
   });
 

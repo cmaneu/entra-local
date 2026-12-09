@@ -1,0 +1,126 @@
+{
+  "$schema": "./schemas/directory.v1.schema.json",
+  "version": 1,
+  "includeBuiltInSeed": false,
+  "tenant": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "displayName": "Example Tenant",
+    "domain": "example.onmicrosoft.com"
+  },
+  "extensionAppId": "dddddddd-1111-0000-0000-000000000001",
+  "customAttributes": [
+    { "name": "Company", "dataType": "string" },
+    { "name": "LoyaltyPoints", "dataType": "int64" },
+    { "name": "AcceptedTerms", "dataType": "boolean" }
+  ],
+  "userFlows": [
+    {
+      "id": "signup-signin",
+      "displayName": "Sign up and sign in",
+      "applications": ["cccccccc-1111-0000-0000-000000000002"],
+      "attributes": ["givenName", "surname", "Company", "AcceptedTerms"],
+      "signInMethod": "emailPassword",
+      "identityProviders": ["google"]
+    }
+  ],
+  "identityProviders": [
+    {
+      "id": "google",
+      "type": "google",
+      "profiles": [
+        { "sub": "g-1", "email": "ada@gmail.test", "givenName": "Ada", "surname": "Lovelace" }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "aaaaaaaa-1111-0000-0000-000000000001",
+      "userPrincipalName": "ada@example.dev",
+      "mail": "ada@example.dev",
+      "displayName": "Ada Lovelace",
+      "givenName": "Ada",
+      "surname": "Lovelace",
+      "password": "Password1!",
+      "identities": [
+        { "signInType": "emailAddress", "issuerAssignedId": "ada@example.dev" },
+        { "signInType": "userName", "issuerAssignedId": "ada" }
+      ],
+      "customAttributes": {
+        "Company": "Analytical Engines",
+        "LoyaltyPoints": 42,
+        "AcceptedTerms": true
+      }
+    },
+    {
+      "id": "aaaaaaaa-1111-0000-0000-000000000002",
+      "userPrincipalName": "grace@example.dev",
+      "mail": "grace@example.dev",
+      "displayName": "Grace Hopper",
+      "givenName": "Grace",
+      "surname": "Hopper",
+      "password": "Password1!",
+      "accountEnabled": true
+    }
+  ],
+  "groups": [
+    {
+      "id": "bbbbbbbb-1111-0000-0000-000000000001",
+      "displayName": "Operators",
+      "description": "People allowed to operate the example app",
+      "members": ["aaaaaaaa-1111-0000-0000-000000000001", "aaaaaaaa-1111-0000-0000-000000000002"]
+    }
+  ],
+  "apps": [
+    {
+      "appId": "cccccccc-1111-0000-0000-000000000001",
+      "displayName": "Example API",
+      "isConfidential": false,
+      "appIdUri": "api://example-api",
+      "scopes": [
+        {
+          "value": "access_as_user",
+          "adminConsentDisplayName": "Access the Example API as the signed-in user"
+        }
+      ],
+      "appRoles": [
+        {
+          "value": "Jobs.Run",
+          "displayName": "Run background jobs",
+          "allowedMemberTypes": ["Application"]
+        }
+      ],
+      "optionalClaims": {
+        "idToken": [],
+        "accessToken": [{ "name": "email" }, { "name": "given_name" }, { "name": "family_name" }]
+      },
+      "groupMembershipClaims": "None",
+      "requestedAccessTokenVersion": 2
+    },
+    {
+      "appId": "cccccccc-1111-0000-0000-000000000002",
+      "displayName": "Example SPA",
+      "isConfidential": false,
+      "redirectUris": [
+        { "uri": "http://localhost:5173", "type": "spa" },
+        { "uri": "http://localhost:5173/", "type": "spa" }
+      ]
+    },
+    {
+      "appId": "cccccccc-1111-0000-0000-000000000003",
+      "displayName": "Example mobile app",
+      "isConfidential": false,
+      "redirectUris": [{ "uri": "myapp://auth", "type": "native" }]
+    },
+    {
+      "appId": "cccccccc-1111-0000-0000-000000000004",
+      "displayName": "Example daemon",
+      "isConfidential": true,
+      "secrets": [
+        {
+          "displayName": "dev secret",
+          "value": "example-dev-secret-not-for-production"
+        }
+      ]
+    }
+  ]
+}

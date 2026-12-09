@@ -1,11 +1,13 @@
 import type { FastifyReply, FastifyRequest, RouteHandlerMethod } from 'fastify';
 import type { Config } from '../config/schema.js';
-import { extractBearer } from '../identity/bearer.js';
+import { extensionName } from '../identity/userFlows.js';
 import { graphMetadataContextUrl, graphPublicUrl } from '../http/pathmap.js';
 import type { Group, User } from '../store/types.js';
 import type { Store } from '../store/store.js';
-import type { AccessTokenClaims } from '../tokens/claims.js';
 import type { TokenService } from '../tokens/service.js';
+import { authenticateGraph } from './auth.js';
+import { sendGraphError } from './errors.js';
+import { FilterError, parseUserFilter } from './filter.js';
 
 /**
  * Minimal read-only Microsoft Graph (feature #10): `GET /graph/v1.0/{me,users,users/{id},groups,
@@ -28,11 +30,6 @@ export interface GraphDeps {
   config: Config;
 }
 
-/** Graph-shaped error body (`microsoft.graph` style). */
-interface GraphErrorBody {
-  error: { code: string; message: string };
-}
-
 /** Graph `microsoft.graph.user` subset returned by this emulator. */
 interface GraphUser {
   '@odata.context'?: string;
@@ -43,6 +40,10 @@ interface GraphUser {
   givenName: string | null;
   surname: string | null;
   accountEnabled: boolean;
+  /** Only when `$select` names `identities`. */
+  identities?: { signInType: string; issuer: string; issuerAssignedId: string }[];
+  /** `extension_<appId>_<Name>` values, only when `$select` names them. */
+  [extension: `extension_${string}`]: string | boolean | number;
 }
 
 /** Graph `microsoft.graph.group` subset returned by this emulator. */
@@ -60,28 +61,25 @@ const DEFAULT_TOP = 100;
 const MAX_TOP = 999;
 
 /** Build a `@odata.context` URL on the Graph base for the given `$metadata#<suffix>`. */
-function odataContext(config: Config, suffix: string): string {
+export function odataContext(config: Config, suffix: string): string {
   return graphMetadataContextUrl(config, suffix);
 }
 
-/** Send a Graph-shaped error. `401` additionally emits the RFC 6750 `WWW-Authenticate` header. */
-function sendGraphError(
-  reply: FastifyReply,
-  status: 401 | 403 | 404,
-  code: string,
-  message: string,
-): void {
-  if (status === 401) {
-    void reply.header('www-authenticate', 'Bearer error="invalid_token"');
-  }
-  void reply
-    .code(status)
-    .type('application/json')
-    .send({ error: { code, message } } satisfies GraphErrorBody);
+/** The lower-cased property names a request's `$select` names. */
+export function selectedProperties(request: FastifyRequest): Set<string> {
+  const raw = firstValue(
+    (request.query as Record<string, string | string[] | undefined>)['$select'],
+  );
+  return new Set(
+    (raw ?? '')
+      .split(',')
+      .map((p) => p.trim().toLowerCase())
+      .filter((p) => p !== ''),
+  );
 }
 
 /** Map a store user to the curated Graph user shape (optionally with the `$entity` context). */
-function toGraphUser(user: User, context?: string): GraphUser {
+export function toGraphUser(user: User, context?: string): GraphUser {
   return {
     ...(context !== undefined ? { '@odata.context': context } : {}),
     id: user.id,
@@ -107,7 +105,7 @@ function toGraphGroup(group: Group, context?: string): GraphGroup {
 }
 
 /** Read a single query value (first element when Fastify parsed a repeated key as an array). */
-function firstValue(raw: string | string[] | undefined): string | undefined {
+export function firstValue(raw: string | string[] | undefined): string | undefined {
   return Array.isArray(raw) ? raw[0] : raw;
 }
 
@@ -144,7 +142,7 @@ function buildNextLink(request: FastifyRequest, config: Config, nextSkip: number
 }
 
 /** Emit an OData collection envelope with `value[]` and a `@odata.nextLink` only when more remain. */
-function sendCollection<T>(
+export function sendCollection<T>(
   request: FastifyRequest,
   reply: FastifyReply,
   config: Config,
@@ -181,37 +179,32 @@ export interface GraphHandlers {
 
 /** Build the Graph handlers bound to the store, token service and config. */
 export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
-  const { store, tokenService, config } = deps;
+  const { store, config } = deps;
 
   /**
-   * Validate the request's Bearer token for the Graph audience. On success returns the decoded
-   * claims; on any failure it sends a `401 InvalidAuthenticationToken` and returns `undefined`.
+   * Graph shape of `user` for this request: the fixed default shape, plus `identities` and
+   * `extension_*` properties only when `$select` names them.
    */
-  async function authenticate(
-    request: FastifyRequest,
-    reply: FastifyReply,
-  ): Promise<AccessTokenClaims | undefined> {
-    const bearer = extractBearer(request.headers.authorization);
-    if (!bearer) {
-      sendGraphError(reply, 401, 'InvalidAuthenticationToken', 'Access token is empty or invalid.');
-      return undefined;
+  function userShape(request: FastifyRequest, user: User, context?: string): GraphUser {
+    const out = toGraphUser(user, context);
+    const select = selectedProperties(request);
+    if (select.has('identities')) out.identities = store.users.listIdentities(user.id);
+    for (const [name, value] of Object.entries(user.customAttributes)) {
+      const wire = extensionName(config, name);
+      if (wire !== undefined && select.has(wire.toLowerCase())) {
+        out[wire as `extension_${string}`] = value;
+      }
     }
-    const result = await tokenService.validateAccessToken(bearer, {
-      audience: config.graphResourceId,
-    });
-    if (!result.valid) {
-      sendGraphError(reply, 401, 'InvalidAuthenticationToken', 'Access token is empty or invalid.');
-      return undefined;
-    }
-    return result.claims;
+    return out;
   }
 
   return {
     async me(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       if (claims.oid == null || claims.oid === '') {
         sendGraphError(
+          request,
           reply,
           403,
           'Authorization_RequestDenied',
@@ -221,20 +214,27 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
       }
       const user = store.users.getById(claims.oid);
       if (!user) {
-        sendGraphError(reply, 404, 'Request_ResourceNotFound', 'The signed-in user was not found.');
+        sendGraphError(
+          request,
+          reply,
+          404,
+          'Request_ResourceNotFound',
+          'The signed-in user was not found.',
+        );
         return;
       }
       void reply
         .code(200)
         .type('application/json')
-        .send(toGraphUser(user, odataContext(config, 'users/$entity')));
+        .send(userShape(request, user, odataContext(config, 'users/$entity')));
     },
 
     async meMemberOf(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       if (claims.oid == null || claims.oid === '') {
         sendGraphError(
+          request,
           reply,
           403,
           'Authorization_RequestDenied',
@@ -243,7 +243,13 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
         return;
       }
       if (!store.users.getById(claims.oid)) {
-        sendGraphError(reply, 404, 'Request_ResourceNotFound', 'The signed-in user was not found.');
+        sendGraphError(
+          request,
+          reply,
+          404,
+          'Request_ResourceNotFound',
+          'The signed-in user was not found.',
+        );
         return;
       }
       const groups = store.groups.listGroupsForUser(claims.oid);
@@ -253,20 +259,56 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
     },
 
     async listUsers(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
-      sendCollection(request, reply, config, 'users', store.users.count(), (skip, top) =>
-        store.users.list({ skip, top }).map((u) => toGraphUser(u)),
+      const rawFilter = firstValue(
+        (request.query as Record<string, string | string[] | undefined>)['$filter'],
+      );
+      if (rawFilter === undefined || rawFilter.trim() === '') {
+        sendCollection(request, reply, config, 'users', store.users.count(), (skip, top) =>
+          store.users.list({ skip, top }).map((u) => userShape(request, u)),
+        );
+        return;
+      }
+      let matches: User[];
+      try {
+        const predicate = parseUserFilter(config, rawFilter);
+        // In memory over the whole directory (an emulator-sized list) so paging stays correct.
+        matches = store.users.list({ skip: 0, top: store.users.count() }).filter((user) => {
+          let identities: ReturnType<typeof store.users.listIdentities> | undefined;
+          return predicate({
+            user,
+            identities: () => (identities ??= store.users.listIdentities(user.id)),
+          });
+        });
+      } catch (err) {
+        if (!(err instanceof FilterError)) throw err;
+        if (err.kind === 'unsupported') {
+          sendGraphError(request, reply, 400, 'Request_UnsupportedQuery', 'Unsupported Query.');
+        } else {
+          sendGraphError(
+            request,
+            reply,
+            400,
+            'BadRequest',
+            `Invalid filter clause: ${err.message}`,
+          );
+        }
+        return;
+      }
+      sendCollection(request, reply, config, 'users', matches.length, (skip, top) =>
+        matches.slice(skip, skip + top).map((u) => userShape(request, u)),
       );
     },
 
     async getUser(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       const id = (request.params as { id: string }).id;
       const user = store.users.getById(id) ?? store.users.getByUpn(id);
       if (!user) {
         sendGraphError(
+          request,
           reply,
           404,
           'Request_ResourceNotFound',
@@ -277,16 +319,17 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
       void reply
         .code(200)
         .type('application/json')
-        .send(toGraphUser(user, odataContext(config, 'users/$entity')));
+        .send(userShape(request, user, odataContext(config, 'users/$entity')));
     },
 
     async getUserMemberOf(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       const id = (request.params as { id: string }).id;
       const user = store.users.getById(id) ?? store.users.getByUpn(id);
       if (!user) {
         sendGraphError(
+          request,
           reply,
           404,
           'Request_ResourceNotFound',
@@ -301,7 +344,7 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
     },
 
     async listGroups(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       sendCollection(request, reply, config, 'groups', store.groups.count(), (skip, top) =>
         store.groups.list({ skip, top }).map((g) => toGraphGroup(g)),
@@ -309,12 +352,13 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
     },
 
     async getGroup(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       const id = (request.params as { id: string }).id;
       const group = store.groups.getById(id);
       if (!group) {
         sendGraphError(
+          request,
           reply,
           404,
           'Request_ResourceNotFound',
@@ -329,11 +373,12 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
     },
 
     async listGroupMembers(request, reply) {
-      const claims = await authenticate(request, reply);
+      const claims = await authenticateGraph(deps, request, reply);
       if (!claims) return;
       const id = (request.params as { id: string }).id;
       if (!store.groups.getById(id)) {
         sendGraphError(
+          request,
           reply,
           404,
           'Request_ResourceNotFound',
@@ -343,7 +388,7 @@ export function createGraphHandlers(deps: GraphDeps): GraphHandlers {
       }
       const members = store.groups.listMembers(id);
       sendCollection(request, reply, config, 'directoryObjects', members.length, (skip, top) =>
-        members.slice(skip, skip + top).map((u) => toGraphUser(u)),
+        members.slice(skip, skip + top).map((u) => userShape(request, u)),
       );
     },
   };

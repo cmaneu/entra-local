@@ -9,6 +9,11 @@ import {
   scopeNames,
   scopeString,
 } from './claims.js';
+import {
+  applyProvidedClaims,
+  type ProvidedClaims,
+  type TokenIssuanceCallout,
+} from '../identity/tokenIssuanceCallout.js';
 import type { SigningService } from './keys.js';
 import { mintAccessToken, mintIdToken } from './mint.js';
 import type { RefreshTokenService } from './refresh.js';
@@ -27,7 +32,8 @@ export type GrantType =
   | 'authorization_code'
   | 'refresh_token'
   | 'client_credentials'
-  | 'device_code';
+  | 'device_code'
+  | 'native';
 
 /** The standard OAuth token-endpoint success JSON. */
 export interface TokenResponse {
@@ -59,6 +65,8 @@ export interface BuildTokenResponseParams {
   audience?: string;
   /** Echoed into the ID token when present. */
   nonce?: string | null;
+  /** `idp` claim (ID and access token) for a federated sign-in; omitted for local accounts. */
+  idp?: string | null;
   grant: GrantType;
   /** App-only granted app roles (client credentials). */
   roles?: readonly string[];
@@ -68,6 +76,10 @@ export interface BuildTokenResponseParams {
   ipAddress?: string;
   /** Authentication/session time (epoch seconds), sourced into the `auth_time` optional claim. */
   authTime?: number;
+  /** Emit `auth_time` in the ID token regardless of optional-claim config (authorize `max_age`). */
+  includeAuthTimeClaim?: boolean;
+  /** Authentication methods to emit as the `amr` claim (an MFA sign-in); no claim when absent or empty. */
+  amr?: readonly string[];
   /** Override the build clock (seconds) for deterministic responses; defaults to the service clock. */
   now?: number;
 }
@@ -87,7 +99,15 @@ export interface TokenResponseBuilderDeps {
   clock: () => number;
   /** Optional warning sink for unsupported configured optional claims (defaults to no-op). */
   warn?: (message: string) => void;
+  /** The OnTokenIssuanceStart custom claims provider callout; absent unless configured. */
+  tokenIssuance?: TokenIssuanceCallout;
 }
+
+/**
+ * The grants whose delegated tokens go through the OnTokenIssuanceStart callout. A refresh token
+ * redemption does not (what Entra does there is unverified), nor does client credentials (no user).
+ */
+const CALLOUT_GRANTS: readonly GrantType[] = ['authorization_code', 'device_code', 'native'];
 
 export interface TokenResponseBuilder {
   buildTokenResponse(params: BuildTokenResponseParams): Promise<TokenResponse>;
@@ -99,6 +119,7 @@ export function createTokenResponseBuilder(deps: TokenResponseBuilderDeps): Toke
   const accessLifetime = config.tokenLifetimes.accessToken;
   const idLifetime = config.tokenLifetimes.idToken;
   const warn = deps.warn ?? (() => {});
+  const { tokenIssuance } = deps;
 
   /** Log a warning for each configured optional claim Entra Local does not support. */
   const warnUnsupported = (appId: string, kind: string, names: string[]): void => {
@@ -114,6 +135,29 @@ export function createTokenResponseBuilder(deps: TokenResponseBuilderDeps): Toke
       const delegated = user !== null;
       const audience = params.audience ?? resolveAudience(params.resource, config, store);
       const names = scopeNames(params.scopes);
+
+      // OnTokenIssuanceStart: one call per token response, before anything is minted. A failure
+      // throws (the token endpoint answers with the error); no token is issued.
+      let provided: ProvidedClaims = {};
+      if (
+        delegated &&
+        tokenIssuance?.appliesTo(params.app.appId) &&
+        CALLOUT_GRANTS.includes(params.grant)
+      ) {
+        provided = await tokenIssuance.provideClaims({
+          tenantId,
+          client: params.app,
+          resource: { appId: audience, registration: store.apps.getByAppId(audience) },
+          graphResourceId: config.graphResourceId,
+          user,
+          clientIp: params.ipAddress,
+        });
+      }
+      const applyProvided = (target: Record<string, unknown>, kind: string): void => {
+        for (const name of applyProvidedClaims(target, provided)) {
+          warn(`Ignoring the protected claim '${name}' from the token issuance callout (${kind}).`);
+        }
+      };
 
       // Access-token optional/group claims come from the *resource/API* app registration (the app
       // whose appId equals the resolved audience), never the client — unless the client is the
@@ -158,6 +202,9 @@ export function createTokenResponseBuilder(deps: TokenResponseBuilderDeps): Toke
             lifetimeSeconds: accessLifetime,
           });
       Object.assign(accessPayload, accessClaims);
+      if (delegated && params.idp) accessPayload.idp = params.idp;
+      if (delegated && params.amr && params.amr.length > 0) accessPayload.amr = [...params.amr];
+      applyProvided(accessPayload, 'access token');
 
       const accessToken = await mintAccessToken(signing, tenantId, accessPayload);
 
@@ -193,6 +240,12 @@ export function createTokenResponseBuilder(deps: TokenResponseBuilderDeps): Toke
           lifetimeSeconds: idLifetime,
         });
         Object.assign(idPayload, idResolved.claims);
+        if (params.includeAuthTimeClaim && params.authTime !== undefined) {
+          idPayload.auth_time = params.authTime;
+        }
+        if (params.idp) idPayload.idp = params.idp;
+        if (params.amr && params.amr.length > 0) idPayload.amr = [...params.amr];
+        applyProvided(idPayload, 'ID token');
         response.id_token = await mintIdToken(signing, tenantId, idPayload);
       }
 
@@ -204,6 +257,7 @@ export function createTokenResponseBuilder(deps: TokenResponseBuilderDeps): Toke
           userId: user.id,
           scopes: params.scopes,
           resource: params.resource ?? null,
+          idp: params.idp ?? null,
         });
       }
 

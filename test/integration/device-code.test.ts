@@ -257,6 +257,20 @@ describe('device_code polling grant (criteria 4-11)', () => {
     expect(ctx.app.store.deviceCodes.getByDeviceCodeHash(sha256(da.device_code))).toBeUndefined();
   });
 
+  it('a user disabled after approval → 400 invalid_grant AADSTS50057', async () => {
+    ctx = await buildTestApp();
+    const da = await newDeviceCode(ctx, 'openid offline_access');
+    ctx.app.store.deviceCodes.approve(da.user_code, SEED.userAliceId);
+    ctx.app.store.users.update(SEED.userAliceId, { accountEnabled: false });
+
+    const res = await poll(ctx, { device_code: da.device_code, client_id: SPA });
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as { error: string; error_description: string; error_codes?: number[] };
+    expect(body.error).toBe('invalid_grant');
+    expect(body.error_codes).toEqual([50057]);
+    expect(body.error_description).toContain('AADSTS50057');
+  });
+
   it('concurrent redemption: exactly one 200, the other invalid_grant (criterion 7)', async () => {
     ctx = await buildTestApp();
     const da = await newDeviceCode(ctx, 'openid');

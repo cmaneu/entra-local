@@ -1,14 +1,32 @@
 import type { FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
+import { initialTenantDomain } from '../config/directoryFile.js';
+import type { Config } from '../config/schema.js';
 import { TENANT_ALIASES } from './pathmap.js';
 
+/**
+ * Domain-form tenant aliases an External ID tenant also answers to: the directory file's
+ * `tenant.domain` and its `<subdomain>.onmicrosoft.com` form (what MSAL appends to a
+ * `https://<subdomain>.ciamlogin.com/` authority). Lower-cased; empty without a directory domain, so
+ * default behaviour is unchanged.
+ */
+export function tenantDomainAliases(config: Pick<Config, 'directory'>): string[] {
+  const domain = config.directory?.tenant.domain?.trim().toLowerCase();
+  if (!domain) return [];
+  return [...new Set([domain, initialTenantDomain(config.directory, '')])];
+}
+
 /** Build the allowlist of accepted `{tenant}` segment values for the configured tenant. */
-export function tenantAllowlist(tenantId: string): string[] {
-  return [tenantId, ...TENANT_ALIASES];
+export function tenantAllowlist(tenantId: string, domainAliases: readonly string[] = []): string[] {
+  return [tenantId, ...TENANT_ALIASES, ...domainAliases];
 }
 
 /** Whether a `{tenant}` path segment is allowed for the configured tenant. */
-export function isAllowedTenant(tenant: string, tenantId: string): boolean {
-  return tenantAllowlist(tenantId).includes(tenant);
+export function isAllowedTenant(
+  tenant: string,
+  tenantId: string,
+  domainAliases: readonly string[] = [],
+): boolean {
+  return tenantAllowlist(tenantId).includes(tenant) || domainAliases.includes(tenant.toLowerCase());
 }
 
 type TenantParams = { tenant?: string };
@@ -26,8 +44,8 @@ export function tenantGuard(style: 'oauth' | 'discovery'): preHandlerHookHandler
     done: (err?: Error) => void,
   ): void {
     const tenant = (request.params as TenantParams).tenant ?? '';
-    const tenantId = request.server.config.tenantId;
-    if (isAllowedTenant(tenant, tenantId)) {
+    const { config } = request.server;
+    if (isAllowedTenant(tenant, config.tenantId, tenantDomainAliases(config))) {
       done();
       return;
     }

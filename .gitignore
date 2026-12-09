@@ -39,3 +39,7 @@ test/compat/python/.venv/
 .DS_Store
 .vscode/
 .idea/
+
+# Microsoft Graph .NET SDK smoke-test build artifacts
+test/compat/dotnet-graph/bin/
+test/compat/dotnet-graph/obj/

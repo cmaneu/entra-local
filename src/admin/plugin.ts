@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { adminErrorHandler, adminNotFound } from './errors.js';
 import { registerAppRoutes } from './routes.apps.js';
 import { registerGroupRoutes } from './routes.groups.js';
+import { registerOutboxRoutes } from './routes.outbox.js';
 import { registerSystemRoutes } from './routes.system.js';
 import { registerUserRoutes } from './routes.users.js';
 
@@ -22,6 +23,7 @@ export async function registerAdminApi(app: FastifyInstance): Promise<void> {
       registerGroupRoutes(admin);
       registerAppRoutes(admin);
       registerSystemRoutes(admin);
+      registerOutboxRoutes(admin);
 
       done();
     },

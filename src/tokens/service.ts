@@ -11,7 +11,12 @@ import {
   type RedeemAuthCodeResult,
 } from './authCode.js';
 import type { AccessTokenClaims, IdTokenClaims } from './claims.js';
-import { buildDelegatedAccessClaims, buildIdTokenClaims, pairwiseSub } from './claims.js';
+import {
+  buildCustomExtensionAccessClaims,
+  buildDelegatedAccessClaims,
+  buildIdTokenClaims,
+  pairwiseSub,
+} from './claims.js';
 import type { SigningService } from './keys.js';
 import { mintAccessToken, mintIdToken } from './mint.js';
 import type { AppRegistration, User } from '../store/types.js';
@@ -22,6 +27,12 @@ import {
   type RedeemRefreshTokenParams,
   type RedeemRefreshTokenResult,
 } from './refresh.js';
+import {
+  announceTokenIssuanceCallout,
+  createTokenIssuanceCallout,
+  type TokenIssuanceCallout,
+} from '../identity/tokenIssuanceCallout.js';
+import type { CalloutLog } from '../identity/customExtension.js';
 import {
   createTokenResponseBuilder,
   type BuildTokenResponseParams,
@@ -47,6 +58,11 @@ export interface TokenService {
   mintIdToken(tenantId: string, claims: IdTokenClaims): Promise<string>;
   /** Mint a signed access token from assembled claims (low-level). */
   mintAccessToken(tenantId: string, claims: AccessTokenClaims): Promise<string>;
+  /**
+   * Mint the app-only token Entra's authentication-events service presents to a custom
+   * authentication extension; `audience` is the receiver's app registration id (GUID).
+   */
+  mintCustomExtensionToken(params: { audience: string }): Promise<string>;
   /** Validate an incoming bearer access token (signature/iss/aud/exp/nbf/scope/role). */
   validateAccessToken(
     bearer: string,
@@ -98,6 +114,10 @@ export interface CreateTokenServiceDeps {
   clock?: Clock;
   /** Optional warning sink for unsupported configured optional claims (defaults to no-op). */
   warn?: (message: string) => void;
+  /** Log sink of the token issuance callout (defaults to silent). */
+  calloutLog?: CalloutLog;
+  /** Tests: replaces `fetch` in the token issuance callout. */
+  calloutFetch?: typeof fetch;
 }
 
 /** Assemble the token service over the store, signing service and config. */
@@ -109,6 +129,30 @@ export function createTokenService(deps: CreateTokenServiceDeps): TokenService {
 
   const authCodes = createAuthCodeService(store, clock, config.tokenLifetimes.authCode);
   const refresh = createRefreshTokenService(store, clock, config.tokenLifetimes.refreshToken);
+  const mintCustomExtensionToken = ({ audience }: { audience: string }): Promise<string> =>
+    mintAccessToken(
+      signing,
+      tenantId,
+      buildCustomExtensionAccessClaims({
+        tenantId,
+        issuer,
+        audience,
+        now: clock(),
+        lifetimeSeconds: config.tokenLifetimes.accessToken,
+      }),
+    );
+  let tokenIssuance: TokenIssuanceCallout | undefined;
+  if (config.tokenIssuanceCallout) {
+    const log = deps.calloutLog ?? { info: () => {}, warn: () => {}, error: () => {} };
+    announceTokenIssuanceCallout(config.tokenIssuanceCallout, store, log);
+    tokenIssuance = createTokenIssuanceCallout({
+      config,
+      store,
+      mintToken: (audience) => mintCustomExtensionToken({ audience }),
+      log,
+      ...(deps.calloutFetch !== undefined ? { fetch: deps.calloutFetch } : {}),
+    });
+  }
   const responseBuilder = createTokenResponseBuilder({
     store,
     signing,
@@ -118,6 +162,7 @@ export function createTokenService(deps: CreateTokenServiceDeps): TokenService {
     tenantId,
     clock,
     ...(deps.warn !== undefined ? { warn: deps.warn } : {}),
+    ...(tokenIssuance !== undefined ? { tokenIssuance } : {}),
   });
   const validator = createAccessTokenValidator(signing, config, issuer, clock);
 
@@ -125,6 +170,7 @@ export function createTokenService(deps: CreateTokenServiceDeps): TokenService {
     buildTokenResponse: (params) => responseBuilder.buildTokenResponse(params),
     mintIdToken: (tid, claims) => mintIdToken(signing, tid, claims),
     mintAccessToken: (tid, claims) => mintAccessToken(signing, tid, claims),
+    mintCustomExtensionToken,
     validateAccessToken: (bearer, opts) => validator(bearer, opts),
     issueAuthCode: (params) => authCodes.issueAuthCode(params),
     redeemAuthCode: (params) => authCodes.redeemAuthCode(params),
@@ -191,6 +237,11 @@ export function registerTokenService(app: FastifyInstance): void {
     signing: app.signing,
     config: app.config,
     warn: (message) => app.log.warn(message),
+    calloutLog: {
+      info: (message) => app.log.info(message),
+      warn: (message) => app.log.warn(message),
+      error: (message) => app.log.error(message),
+    },
   });
   app.decorate('tokenService', tokenService);
 }

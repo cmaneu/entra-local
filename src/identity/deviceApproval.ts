@@ -6,6 +6,20 @@ import type { Store } from '../store/store.js';
 import type { DeviceCode, Session, User } from '../store/types.js';
 import { createSignedStateSigner, type SignedStateSigner } from './authState.js';
 import { field, type Body } from './clientAuth.js';
+import { primaryLanguageTag } from './codeDelivery.js';
+import { AMR_PASSWORD, mfaPolicyFor } from './mfa.js';
+import {
+  createMfaCodeLedger,
+  runHostedMfaStep,
+  startHostedMfa,
+  type HostedMfaBase,
+  type HostedMfaDeps,
+  type MfaCodeLedger,
+  type MfaState,
+} from './mfaHosted.js';
+import { MFA_FIELDS } from './mfaPage.js';
+import { correlationId } from './token.js';
+import { usesEmailOtp } from './userFlows.js';
 import { normalizeUserCode } from './deviceCode.js';
 import { buildIssuer } from './metadata.js';
 import { splitScopes } from './scopes.js';
@@ -51,6 +65,9 @@ interface ApprovalContext {
   store: Store;
   config: Config;
   signer: SignedStateSigner<DeviceApprovalState>;
+  /** Signer and code ledger of the MFA challenge shown before an approval. */
+  mfaSigner: SignedStateSigner<MfaState>;
+  mfaCodes: MfaCodeLedger;
   issuer: string;
 }
 
@@ -305,7 +322,7 @@ function handleSignin(
   if (ctx.config.requirePassword) {
     const username = field(body, SIGNIN_FIELDS.username) ?? '';
     const password = field(body, SIGNIN_FIELDS.password) ?? '';
-    const candidate = ctx.store.users.getByUpn(username);
+    const candidate = ctx.store.users.findBySignInName(username);
     if (
       !candidate ||
       !candidate.accountEnabled ||
@@ -339,6 +356,7 @@ function handleSignin(
   const session = ctx.store.sessions.create({
     userId: user.id,
     expiresAt: nowSeconds() + SESSION_LIFETIME_SECONDS,
+    ...(ctx.config.requirePassword ? { amr: AMR_PASSWORD } : {}),
   });
   void reply.setCookie(SESSION_COOKIE, session.id, {
     httpOnly: true,
@@ -352,13 +370,98 @@ function handleSignin(
   renderConsent(reply, ctx, tenant, row, session, user);
 }
 
-/** `__el_step=decide`: verify CSRF (`sid`), re-validate the code, then approve/deny. */
-function handleDecide(
+/** The MFA policy that applies to the app of a device code (none for an e-mail OTP flow). */
+function devicePolicy(ctx: ApprovalContext, appId: string) {
+  return usesEmailOtp(ctx.config, appId) ? undefined : mfaPolicyFor(ctx.config, appId);
+}
+
+function mfaDeps(request: FastifyRequest, ctx: ApprovalContext): HostedMfaDeps {
+  return {
+    store: ctx.store,
+    config: ctx.config,
+    signer: ctx.mfaSigner,
+    codes: ctx.mfaCodes,
+    now: Date.now,
+    deliver: request.server.codeDelivery.deliverCode,
+  };
+}
+
+function mfaBase(
+  request: FastifyRequest,
+  ctx: ApprovalContext,
+  tenant: string,
+  row: DeviceCode,
+  signedState: string,
+): HostedMfaBase {
+  const app = ctx.store.apps.getByAppId(row.appId);
+  return {
+    actionPath: verifyPath(tenant),
+    signedState,
+    appName: app?.displayName ?? row.appId,
+    continueTo: app?.displayName ?? row.appId,
+    tenantId: ctx.config.tenantId,
+    issuer: ctx.issuer,
+    clientId: row.appId,
+    locale: primaryLanguageTag(request.headers['accept-language']),
+    clientIp: request.ip,
+    correlationId: correlationId(request),
+  };
+}
+
+/**
+ * The MFA challenge of an approval (the app's user flow requires MFA and the session has not done
+ * it): verify the code, record `mfa` on the session and show the consent screen again.
+ */
+async function handleMfa(
   request: FastifyRequest,
   reply: FastifyReply,
   ctx: ApprovalContext,
   body: Body,
-): void {
+  tenant: string,
+): Promise<void> {
+  const signed = field(body, SIGNIN_FIELDS.state);
+  const state = signed ? ctx.signer.verify(signed) : undefined;
+  const sess = resolveSession(request, ctx.store);
+  if (!state || !sess || !state.sid || state.sid !== sess.session.id) {
+    errorPage(reply, ctx, 'Invalid request', 'The approval request could not be verified.');
+    return;
+  }
+  const loaded = loadPendingByUserCode(ctx, state.userCode);
+  if ('error' in loaded) {
+    errorPage(reply, ctx, 'Code not available', loaded.error);
+    return;
+  }
+  const policy = devicePolicy(ctx, loaded.row.appId);
+  if (!policy) {
+    renderConsent(reply, ctx, tenant, loaded.row, sess.session, sess.user);
+    return;
+  }
+  const outcome = await runHostedMfaStep(
+    mfaDeps(request, ctx),
+    mfaBase(request, ctx, tenant, loaded.row, signed as string),
+    policy,
+    body,
+  );
+  if (outcome.kind === 'html') {
+    sendHtml(reply, outcome.status, outcome.html);
+    return;
+  }
+  if (outcome.user.id !== sess.session.userId) {
+    errorPage(reply, ctx, 'Invalid request', 'The approval request could not be verified.');
+    return;
+  }
+  ctx.store.sessions.setAmr(sess.session.id, outcome.amr);
+  renderConsent(reply, ctx, tenant, loaded.row, { ...sess.session, amr: outcome.amr }, sess.user);
+}
+
+/** `__el_step=decide`: verify CSRF (`sid`), re-validate the code, then approve/deny. */
+async function handleDecide(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  ctx: ApprovalContext,
+  body: Body,
+  tenant: string,
+): Promise<void> {
   const signed = field(body, SIGNIN_FIELDS.state);
   const state = signed ? ctx.signer.verify(signed) : undefined;
   if (!state) {
@@ -387,6 +490,19 @@ function handleDecide(
 
   const decision = field(body, DEVICE_FIELDS.decision);
   if (decision === 'approve') {
+    // An app that requires MFA is approved only from a session that completed it.
+    const policy = devicePolicy(ctx, row.appId);
+    if (policy && !sess.session.amr.includes('mfa')) {
+      const outcome = await startHostedMfa(
+        mfaDeps(request, ctx),
+        mfaBase(request, ctx, tenant, row, signed as string),
+        sess.user,
+        policy,
+        [...new Set([...sess.session.amr, 'mfa'])],
+      );
+      if (outcome.kind === 'html') sendHtml(reply, outcome.status, outcome.html);
+      return;
+    }
     const approved = ctx.store.deviceCodes.approve(row.userCode, sess.session.userId);
     if (!approved) {
       errorPage(reply, ctx, 'Code not available', 'This code was already used.');
@@ -429,6 +545,8 @@ export function registerDeviceApprovalRoutes(app: FastifyInstance): void {
     store: app.store,
     config: app.config,
     signer: createSignedStateSigner<DeviceApprovalState>(),
+    mfaSigner: createSignedStateSigner<MfaState>(),
+    mfaCodes: createMfaCodeLedger(),
     issuer: buildIssuer(app.config),
   };
   const guard = { preHandler: tenantGuard('oauth') };
@@ -444,16 +562,18 @@ export function registerDeviceApprovalRoutes(app: FastifyInstance): void {
   app.post(
     tenantRoute(`${TENANT_ENDPOINTS.devicecode}/verify`),
     guard,
-    (request: FastifyRequest, reply: FastifyReply): void => {
+    async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const tenant = (request.params as { tenant?: string }).tenant ?? ctx.config.tenantId;
       const body = (request.body ?? {}) as Body;
       const step = field(body, DEVICE_FIELDS.step);
-      if (step === 'lookup') {
+      if (field(body, MFA_FIELDS.mfa) !== undefined) {
+        await handleMfa(request, reply, ctx, body, tenant);
+      } else if (step === 'lookup') {
         handleLookup(request, reply, ctx, body, tenant);
       } else if (step === 'signin') {
         handleSignin(request, reply, ctx, body, tenant);
       } else if (step === 'decide') {
-        handleDecide(request, reply, ctx, body);
+        await handleDecide(request, reply, ctx, body, tenant);
       } else {
         errorPage(reply, ctx, 'Invalid request', 'Unrecognized approval step.');
       }

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { ConfigError, loadConfig } from './config/loadConfig.js';
 import { createServer } from './server.js';
+import { DirectoryConflictError } from './store/directory.js';
 import { isCliCommand, runCli } from './cli/index.js';
 
 /**
@@ -22,7 +23,16 @@ async function startServer(): Promise<void> {
     throw err;
   }
 
-  const server = await createServer(config);
+  let server;
+  try {
+    server = await createServer(config);
+  } catch (err) {
+    if (err instanceof DirectoryConflictError) {
+      process.stderr.write(`${err.message}\n`);
+      process.exit(1);
+    }
+    throw err;
+  }
   const { app, origin } = server;
 
   const collapsed =

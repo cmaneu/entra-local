@@ -22,15 +22,27 @@ export function openDatabase(dbPath: string): Database {
   return db;
 }
 
-/** Run `fn` inside an IMMEDIATE transaction, committing on success and rolling back on error. */
+const depths = new WeakMap<Database, number>();
+
+/**
+ * Run `fn` inside a transaction, committing on success and rolling back on error. Calls nested
+ * inside another `transaction` on the same connection become SAVEPOINTs, so a composed operation
+ * (for example reset + seed + directory file) is atomic while each part stays independently
+ * usable.
+ */
 export function transaction<T>(db: Database, fn: () => T): T {
-  db.exec('BEGIN');
+  const depth = depths.get(db) ?? 0;
+  const savepoint = `el_sp_${depth}`;
+  db.exec(depth === 0 ? 'BEGIN' : `SAVEPOINT ${savepoint}`);
+  depths.set(db, depth + 1);
   try {
     const result = fn();
-    db.exec('COMMIT');
+    db.exec(depth === 0 ? 'COMMIT' : `RELEASE ${savepoint}`);
     return result;
   } catch (err) {
-    db.exec('ROLLBACK');
+    db.exec(depth === 0 ? 'ROLLBACK' : `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
     throw err;
+  } finally {
+    depths.set(db, depth);
   }
 }

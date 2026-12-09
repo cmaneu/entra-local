@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { deterministicGuid } from '../config/directoryFile.js';
 import type { Config } from '../config/schema.js';
 import type { Store } from '../store/store.js';
 import type { AppRegistration, User } from '../store/types.js';
@@ -208,6 +209,51 @@ export function buildAppOnlyAccessClaims(params: AppOnlyAccessClaimsParams): Acc
     azp: app.appId,
     appid: app.appId,
     roles: [...roles],
+    ver: TOKEN_VERSION,
+  };
+}
+
+/**
+ * The application id of Entra's authentication-events service: the `azp`/`appid` of the token it
+ * presents to a custom authentication extension (documented for receivers to validate).
+ */
+export const AUTHENTICATION_EVENTS_APP_ID = '99045fe1-7639-4a75-9d4a-577b6ca3810f';
+
+/** Stable service-principal object id of `appId` in `tenantId` (the emulator has no such object). */
+export function servicePrincipalObjectId(tenantId: string, appId: string): string {
+  return deterministicGuid(`${tenantId.toLowerCase()}:servicePrincipal:${appId.toLowerCase()}`);
+}
+
+export interface CustomExtensionAccessClaimsParams {
+  tenantId: string;
+  issuer: string;
+  /** The receiver's app registration id (GUID); v2 tokens carry the GUID. */
+  audience: string;
+  now: number;
+  lifetimeSeconds: number;
+}
+
+/**
+ * The app-only v2 token Entra's authentication-events service presents to a custom authentication
+ * extension. No `roles`, `scp` or `idtyp`: no app role of the receiver is assigned to that service
+ * principal. The opaque `aio`/`rh`/`uti`/`azpacr` claims of real tokens are not emitted.
+ */
+export function buildCustomExtensionAccessClaims(
+  params: CustomExtensionAccessClaimsParams,
+): AccessTokenClaims {
+  const { tenantId, issuer, audience, now, lifetimeSeconds } = params;
+  const objectId = servicePrincipalObjectId(tenantId, AUTHENTICATION_EVENTS_APP_ID);
+  return {
+    iss: issuer,
+    sub: objectId,
+    aud: audience,
+    exp: now + lifetimeSeconds,
+    iat: now,
+    nbf: now,
+    tid: tenantId,
+    azp: AUTHENTICATION_EVENTS_APP_ID,
+    appid: AUTHENTICATION_EVENTS_APP_ID,
+    oid: objectId,
     ver: TOKEN_VERSION,
   };
 }

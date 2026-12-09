@@ -1,5 +1,6 @@
 import type { Config } from '../config/schema.js';
 import { TENANT_ENDPOINTS, graphUserInfoUrl } from '../http/pathmap.js';
+import { isExternalIdDirectory } from '../tokens/accessTokenVersion.js';
 
 /**
  * OIDC discovery metadata + the canonical issuer / endpoint-URL derivation. This module owns the
@@ -31,6 +32,34 @@ export interface DiscoveryMetadata {
   token_endpoint_auth_methods_supported: string[];
   code_challenge_methods_supported: string[];
   claims_supported: string[];
+  /** External ID (CIAM) only: the extra fields a real `ciamlogin.com` discovery document carries. */
+  request_uri_parameter_supported?: boolean;
+  http_logout_supported?: boolean;
+  frontchannel_logout_supported?: boolean;
+  kerberos_endpoint?: string;
+  tenant_region_scope?: string;
+  cloud_instance_name?: string;
+  cloud_graph_host_name?: string;
+  msgraph_host?: string;
+  rbac_url?: string;
+}
+
+/**
+ * Fields an External ID discovery document adds (values as published for the public cloud;
+ * `tenant_region_scope` is provisional: real tenants report their region, for example `EU`).
+ */
+function externalIdExtras(config: Config): Partial<DiscoveryMetadata> {
+  return {
+    request_uri_parameter_supported: false,
+    http_logout_supported: true,
+    frontchannel_logout_supported: true,
+    kerberos_endpoint: tenantUrl(config, 'kerberos'),
+    tenant_region_scope: 'NA',
+    cloud_instance_name: 'microsoftonline.com',
+    cloud_graph_host_name: 'graph.windows.net',
+    msgraph_host: 'graph.microsoft.com',
+    rbac_url: 'https://pas.windows.net',
+  };
 }
 
 /**
@@ -54,7 +83,7 @@ function tenantUrl(config: Config, suffix: string): string {
  * grant (#15) alongside `authorization_code`/`refresh_token`/`client_credentials`.
  */
 export function buildDiscoveryMetadata(config: Config): DiscoveryMetadata {
-  return {
+  const base: DiscoveryMetadata = {
     issuer: buildIssuer(config),
     authorization_endpoint: tenantUrl(config, TENANT_ENDPOINTS.authorize),
     token_endpoint: tenantUrl(config, TENANT_ENDPOINTS.token),
@@ -91,4 +120,5 @@ export function buildDiscoveryMetadata(config: Config): DiscoveryMetadata {
       'ver',
     ],
   };
+  return isExternalIdDirectory(config) ? { ...base, ...externalIdExtras(config) } : base;
 }

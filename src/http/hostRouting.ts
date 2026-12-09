@@ -21,7 +21,10 @@ export type HostRole = 'login' | 'portal' | 'graph' | 'compat';
 export interface HostRouter {
   /** Classify a request's `Host` header into the surface it is allowed to serve. */
   role(hostHeader: string | undefined): HostRole;
-  /** Pre-routing URL rewrite: prefix `/graph` to root Graph paths on the Graph host. */
+  /**
+   * Pre-routing URL rewrite: prefix `/graph` to root Graph paths on the Graph host, and (only with
+   * `GRAPH_WRITES`) to `/v1.0/*` on the compat host.
+   */
   rewriteUrl(url: string, hostHeader: string | undefined): string;
 }
 
@@ -57,6 +60,11 @@ function isGraphRootPath(path: string): boolean {
   return (
     path === '/v1.0' || path.startsWith('/v1.0/') || path === '/oidc' || path.startsWith('/oidc/')
   );
+}
+
+/** The Graph API root `/v1.0` and everything beneath it. */
+function isV1Path(path: string): boolean {
+  return path === '/v1.0' || path.startsWith('/v1.0/');
 }
 
 /** STS / login slice: the tenanted OIDC routes `/{tenant}/<oauth2|discovery|v2.0|openid>/...`. */
@@ -107,7 +115,13 @@ export function createHostRouter(config: Config): HostRouter {
   }
 
   function rewriteUrl(url: string, hostHeader: string | undefined): string {
-    if (role(hostHeader) !== 'graph') return url;
+    const hostRole = role(hostHeader);
+    if (hostRole === 'compat') {
+      // With Graph writes on, the compat host also answers `/v1.0/*` (SDK base URL `<origin>/v1.0`:
+      // the .NET batch serializer needs `/v1.0` as the first path segment). `/oidc` is not aliased.
+      return config.graphWrites && isV1Path(pathOnly(url)) ? `/graph${url}` : url;
+    }
+    if (hostRole !== 'graph') return url;
     const path = pathOnly(url);
     if (isGraphPath(path)) return url;
     if (isGraphRootPath(path)) return `/graph${url}`;

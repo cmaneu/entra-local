@@ -1,4 +1,5 @@
 import type {
+  AccessTokenVersion,
   AppRegistration,
   AppRole,
   AppScope,
@@ -151,6 +152,7 @@ export interface AppDto {
   optionalClaims: OptionalClaimsConfig;
   groupMembershipClaims: GroupMembershipClaims;
   groupOverageLimit: number | null;
+  requestedAccessTokenVersion: AccessTokenVersion | null;
   createdAt: string;
 }
 
@@ -174,6 +176,7 @@ export function toAppDto(app: AppRegistration, sub: AppSubCollections): AppDto {
     optionalClaims: app.optionalClaims,
     groupMembershipClaims: app.groupMembershipClaims,
     groupOverageLimit: app.groupOverageLimit,
+    requestedAccessTokenVersion: app.requestedAccessTokenVersion,
     createdAt: isoFromEpoch(app.createdAt) as string,
   };
 }

@@ -81,6 +81,51 @@ describe('Admin API — users CRUD (criterion 1)', () => {
     expect(gone.statusCode).toBe(404);
   });
 
+  it('deleting a user with a live refresh token → 204 and the token stops working', async () => {
+    ctx = await buildTestApp();
+    const scope = `openid offline_access api://${SEED.appSpaId}/${SEED.spaScopeValue}`;
+    const token = ctx.app.tokenService.issueRefreshToken({
+      appId: SEED.appSpaId,
+      userId: SEED.userBobId,
+      scopes: scope.split(' '),
+      resource: `api://${SEED.appSpaId}`,
+    });
+    const redeem = () =>
+      ctx.inject({
+        method: 'POST',
+        url: `/${TEST_TENANT_ID}/oauth2/v2.0/token`,
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: token,
+          client_id: SEED.appSpaId,
+        }).toString(),
+      });
+    // Redeeming rotates the token; use a fresh one for the deletion check below.
+    const fresh = (await redeem()).json() as { refresh_token: string };
+    expect(fresh.refresh_token).toBeTruthy();
+
+    const del = await ctx.inject({
+      method: 'DELETE',
+      url: `/admin/api/users/${SEED.userBobId}`,
+    });
+    expect(del.statusCode).toBe(204);
+    expect(ctx.app.store.users.getById(SEED.userBobId)).toBeUndefined();
+
+    const after = await ctx.inject({
+      method: 'POST',
+      url: `/${TEST_TENANT_ID}/oauth2/v2.0/token`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: fresh.refresh_token,
+        client_id: SEED.appSpaId,
+      }).toString(),
+    });
+    expect(after.statusCode).toBe(400);
+    expect((after.json() as { error: string }).error).toBe('invalid_grant');
+  });
+
   it('duplicate userPrincipalName → 409 conflict; unknown id → 404 not_found', async () => {
     ctx = await buildTestApp();
     const dup = await ctx.inject({
@@ -439,6 +484,25 @@ describe('Admin API — token configuration', () => {
     expect(dto.optionalClaims.idToken.map((c) => c.name)).toEqual(['email', 'acct']);
     expect(dto.groupMembershipClaims).toBe('SecurityGroup');
     expect(dto.groupOverageLimit).toBe(5);
+  });
+
+  it('patches requestedAccessTokenVersion (1, 2, null) and rejects other values', async () => {
+    ctx = await buildTestApp();
+    const patch = (value: unknown) =>
+      ctx!.inject({
+        method: 'PATCH',
+        url: `/admin/api/apps/${SEED.appSpaId}`,
+        headers: JSON_HEADERS,
+        payload: { requestedAccessTokenVersion: value },
+      });
+    for (const v of [2, 1, null]) {
+      const res = await patch(v);
+      expect(res.statusCode).toBe(200);
+      expect(
+        (res.json() as { requestedAccessTokenVersion: number | null }).requestedAccessTokenVersion,
+      ).toBe(v);
+    }
+    expect((await patch(3)).statusCode).toBe(400);
   });
 
   it('previews the decoded token for a selected user and token type', async () => {
