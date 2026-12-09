@@ -5,14 +5,51 @@ import { tenantGuard } from '../http/tenant.js';
 import type { Store } from '../store/store.js';
 import type { AppRegistration, User } from '../store/types.js';
 import type { TokenService } from '../tokens/service.js';
-import { createAuthStateSigner, type AuthorizeState, type AuthStateSigner } from './authState.js';
+import {
+  createAuthStateSigner,
+  createSignedStateSigner,
+  type AuthorizeState,
+  type AuthStateSigner,
+  type SignedStateSigner,
+} from './authState.js';
 import { buildIssuer } from './metadata.js';
 import { resolveResource, scopesAreValid, splitScopes } from './scopes.js';
+import { primaryLanguageTag } from './codeDelivery.js';
+import { correlationId } from './token.js';
+import { AMR_MFA_ONLY, AMR_OTP, AMR_PASSWORD, AMR_PASSWORD_MFA, mfaPolicyFor } from './mfa.js';
+import {
+  createMfaCodeLedger,
+  runHostedMfaStep,
+  startHostedMfa,
+  type HostedMfaBase,
+  type HostedMfaDeps,
+  type HostedMfaOutcome,
+  type MfaCodeLedger,
+  type MfaState,
+} from './mfaHosted.js';
+import { MFA_FIELDS } from './mfaPage.js';
+import {
+  EMAIL_OTP_FLOW,
+  renderEmailOtpEntry,
+  runEmailOtpStep,
+  type EmailOtpState,
+} from './emailOtpSignIn.js';
+import { usesEmailOtp } from './userFlows.js';
+import {
+  isPasswordResetEnabled,
+  runSelfServiceStep,
+  type SelfServiceBase,
+  type SelfServiceState,
+} from './selfService.js';
+import { renderFederationButtons } from './federation/page.js';
+import { registerFederationRoutes } from './federation/routes.js';
+import { idpsForApp, matchDomainHint, simulatePath } from './federation/providers.js';
 import {
   renderAccountPicker,
   renderErrorPage,
   renderPasswordForm,
   SIGNIN_FIELDS,
+  SS_FIELDS,
 } from './signinPage.js';
 
 /**
@@ -101,6 +138,9 @@ interface ValidatedAuthorize {
   codeChallengeMethod?: string;
   prompt?: string;
   loginHint?: string;
+  /** `max_age` (seconds): a session older than this must re-authenticate. */
+  maxAge?: number;
+  domainHint?: string;
 }
 
 type ValidationOutcome =
@@ -201,6 +241,15 @@ function validateAuthorize(source: ParamSource, store: Store, config: Config): V
     }
   }
 
+  const maxAgeRaw = getParam(source, 'max_age');
+  let maxAge: number | undefined;
+  if (maxAgeRaw !== undefined) {
+    if (!/^\d{1,10}$/.test(maxAgeRaw.trim())) {
+      return redirErr('invalid_request', "The 'max_age' parameter must be a non-negative integer.");
+    }
+    maxAge = Number(maxAgeRaw.trim());
+  }
+
   const validated: ValidatedAuthorize = {
     app,
     redirectUri,
@@ -215,6 +264,10 @@ function validateAuthorize(source: ParamSource, store: Store, config: Config): V
     ...(getParam(source, 'prompt') !== undefined ? { prompt: getParam(source, 'prompt') } : {}),
     ...(getParam(source, 'login_hint') !== undefined
       ? { loginHint: getParam(source, 'login_hint') }
+      : {}),
+    ...(maxAge !== undefined ? { maxAge } : {}),
+    ...(getParam(source, 'domain_hint') !== undefined
+      ? { domainHint: getParam(source, 'domain_hint') }
       : {}),
   };
   return { kind: 'ok', validated };
@@ -305,6 +358,7 @@ function stateToValidated(state: AuthorizeState, app: AppRegistration): Validate
     ...(state.codeChallengeMethod !== undefined
       ? { codeChallengeMethod: state.codeChallengeMethod }
       : {}),
+    ...(state.maxAge !== undefined ? { maxAge: state.maxAge } : {}),
   };
 }
 
@@ -321,6 +375,7 @@ function validatedToState(v: ValidatedAuthorize): AuthorizeState {
     ...(v.nonce !== undefined ? { nonce: v.nonce } : {}),
     ...(v.codeChallenge !== undefined ? { codeChallenge: v.codeChallenge } : {}),
     ...(v.codeChallengeMethod !== undefined ? { codeChallengeMethod: v.codeChallengeMethod } : {}),
+    ...(v.maxAge !== undefined ? { maxAge: v.maxAge } : {}),
   };
 }
 
@@ -329,6 +384,18 @@ interface AuthorizeContext {
   config: Config;
   tokenService: TokenService;
   signer: AuthStateSigner;
+  /** Signer for the self-service flow's second state (`__el_ss`). */
+  ssSigner: SignedStateSigner<SelfServiceState>;
+  /** Signer for the e-mail one-time-passcode sign-in's state (`__el_ss`). */
+  otpSigner: SignedStateSigner<EmailOtpState>;
+  /** Signer for the hosted MFA challenge's state (`__el_mfa`). */
+  mfaSigner: SignedStateSigner<MfaState>;
+  /** The one code each live hosted MFA challenge accepts. */
+  mfaCodes: MfaCodeLedger;
+  /** The one code each live e-mail OTP sign-in attempt accepts. */
+  otpCodes: MfaCodeLedger;
+  /** The one code each live hosted sign-up / password-reset attempt accepts. */
+  ssCodes: MfaCodeLedger;
   issuer: string;
 }
 
@@ -338,6 +405,9 @@ function issueCodeAndRedirect(
   ctx: AuthorizeContext,
   v: ValidatedAuthorize,
   user: User,
+  authTime: number,
+  idp?: string,
+  amr?: readonly string[],
 ): void {
   const code = ctx.tokenService.issueAuthCode({
     appId: v.app.appId,
@@ -348,6 +418,10 @@ function issueCodeAndRedirect(
     codeChallenge: v.codeChallenge ?? null,
     codeChallengeMethod: v.codeChallengeMethod ?? null,
     nonce: v.nonce ?? null,
+    authTime,
+    authTimeClaim: v.maxAge !== undefined,
+    idp: idp ?? null,
+    ...(amr?.includes('mfa') ? { amr } : {}),
   });
   const params = { code, ...(v.state !== undefined ? { state: v.state } : {}) };
 
@@ -381,7 +455,10 @@ function redirectError(
 }
 
 /** Resolve a valid (non-expired, enabled-user) session from the request cookie, if any. */
-function resolveSession(request: FastifyRequest, store: Store): User | undefined {
+function resolveSession(
+  request: FastifyRequest,
+  store: Store,
+): { user: User; authTime: number; amr: string[] } | undefined {
   const sid = request.cookies[SESSION_COOKIE];
   if (!sid) return undefined;
   const now = Math.floor(Date.now() / 1000);
@@ -389,7 +466,19 @@ function resolveSession(request: FastifyRequest, store: Store): User | undefined
   if (!session || session.expiresAt <= now) return undefined;
   const user = store.users.getById(session.userId);
   if (!user || !user.accountEnabled) return undefined;
-  return user;
+  return { user, authTime: session.createdAt, amr: session.amr };
+}
+
+/** Whether `hint` (a `login_hint`) names `user`: UPN, mail or a sign-in identity, any case. */
+function hintMatches(store: Store, user: User, hint: string): boolean {
+  const lower = hint.trim().toLowerCase();
+  return (
+    user.userPrincipalName.toLowerCase() === lower ||
+    (user.mail ?? '').toLowerCase() === lower ||
+    store.users
+      .listIdentities(user.id)
+      .some((i) => i.signInType !== 'federated' && i.issuerAssignedId.toLowerCase() === lower)
+  );
 }
 
 /** Render the appropriate sign-in surface (account-picker or password form) for a validated req. */
@@ -403,6 +492,19 @@ function renderSignIn(
 ): void {
   const actionPath = `/${tenant}/${TENANT_ENDPOINTS.authorize}`;
   const signedState = ctx.signer.sign(validatedToState(v));
+  if (usesEmailOtp(ctx.config, v.app.appId)) {
+    sendHtml(
+      reply,
+      200,
+      renderEmailOtpEntry(
+        selfServiceBase(request, ctx, tenant, v, signedState),
+        v.loginHint ?? '',
+        undefined,
+        renderFederationButtons(tenant, idpsForApp(ctx.config, v.app.appId), signedState),
+      ),
+    );
+    return;
+  }
   const shared = {
     actionPath,
     signedState,
@@ -410,6 +512,13 @@ function renderSignIn(
     continueTo: v.redirectUri,
     tenantId: ctx.config.tenantId,
     issuer: ctx.issuer,
+    selfServiceSignUp: ctx.config.selfServiceSignUp,
+    passwordReset: isPasswordResetEnabled(ctx.config),
+    federationHtml: renderFederationButtons(
+      tenant,
+      idpsForApp(ctx.config, v.app.appId),
+      signedState,
+    ),
   };
   if (ctx.config.requirePassword) {
     sendHtml(
@@ -436,18 +545,41 @@ function renderSignIn(
   );
 }
 
+/** The page chrome shared by the self-service style pages (sign-up, reset, e-mail OTP). */
+function selfServiceBase(
+  request: FastifyRequest,
+  ctx: AuthorizeContext,
+  tenant: string,
+  v: ValidatedAuthorize,
+  signedState: string,
+): SelfServiceBase {
+  return {
+    actionPath: `/${tenant}/${TENANT_ENDPOINTS.authorize}`,
+    signedState,
+    appName: v.app.displayName,
+    continueTo: v.redirectUri,
+    tenantId: ctx.config.tenantId,
+    issuer: ctx.issuer,
+    clientId: v.app.appId,
+    selfServiceSignUp: ctx.config.selfServiceSignUp,
+    locale: primaryLanguageTag(request.headers['accept-language']),
+    clientIp: request.ip,
+    correlationId: correlationId(request),
+  };
+}
+
 /** Enabled users for the configured tenant, ordered for a stable picker. */
 function store_enabledUsers(store: Store): User[] {
   return store.users.list({ top: 100 }).filter((u) => u.accountEnabled);
 }
 
 /** Handle an initial authorize request (GET, or POST without the signed sign-in field). */
-function handleInitialAuthorize(
+async function handleInitialAuthorize(
   request: FastifyRequest,
   reply: FastifyReply,
   ctx: AuthorizeContext,
   source: ParamSource,
-): void {
+): Promise<void> {
   const tenant = (request.params as { tenant?: string }).tenant ?? ctx.config.tenantId;
   const outcome = validateAuthorize(source, ctx.store, ctx.config);
   if (outcome.kind === 'errorPage') {
@@ -470,27 +602,88 @@ function handleInitialAuthorize(
 
   const v = outcome.validated;
   const prompt = v.prompt;
-  const sessionUser = resolveSession(request, ctx.store);
+  // The SSO session only counts when it is recent enough (`max_age`) and belongs to the account
+  // a `login_hint` names; otherwise the request needs an interactive sign-in.
+  const found = resolveSession(request, ctx.store);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const session =
+    found &&
+    (v.maxAge === undefined || nowSeconds - found.authTime <= v.maxAge) &&
+    (v.loginHint === undefined || hintMatches(ctx.store, found.user, v.loginHint))
+      ? found
+      : undefined;
+
+  // An app that requires MFA accepts an SSO session only when it already carries `mfa`
+  // (Conditional Access "require multifactor authentication"); otherwise a challenge is needed.
+  // (MFA does not apply to the e-mail one-time passcode sign-in method, as in External ID.)
+  const mfaPolicy = usesEmailOtp(ctx.config, v.app.appId)
+    ? undefined
+    : mfaPolicyFor(ctx.config, v.app.appId);
+  const sessionNeedsMfa =
+    session !== undefined && mfaPolicy !== undefined && !session.amr.includes('mfa');
 
   if (prompt === 'none') {
-    if (sessionUser) {
-      issueCodeAndRedirect(reply, ctx, v, sessionUser);
+    if (session && sessionNeedsMfa) {
+      redirectError(reply, {
+        kind: 'redirectError',
+        redirectUri: v.redirectUri,
+        responseMode: v.responseMode,
+        error: 'interaction_required',
+        description:
+          `AADSTS50076: Due to a configuration change made by your administrator, or because you ` +
+          `moved to a new location, you must use multi-factor authentication to access '${v.app.appId}'.`,
+        ...(v.state !== undefined ? { state: v.state } : {}),
+      });
+    } else if (session) {
+      issueCodeAndRedirect(reply, ctx, v, session.user, session.authTime, undefined, session.amr);
     } else {
       redirectError(reply, {
         kind: 'redirectError',
         redirectUri: v.redirectUri,
         responseMode: v.responseMode,
         error: 'login_required',
-        description: 'No active emulator session; interactive sign-in is required.',
+        description:
+          'AADSTS50058: A silent sign-in request was sent but no user is signed in. ' +
+          'The session cookie is missing, expired, too old for max_age or belongs to another account.',
         ...(v.state !== undefined ? { state: v.state } : {}),
       });
     }
     return;
   }
 
+  // `prompt=create` goes straight to self-service sign-up (skipping SSO) when it is enabled;
+  // otherwise it is ignored like any other unknown prompt value.
+  if (prompt === 'create' && ctx.config.selfServiceSignUp) {
+    await handleSelfService(request, reply, ctx, tenant, v, ctx.signer.sign(validatedToState(v)), {
+      [SS_FIELDS.flow]: 'signup',
+    });
+    return;
+  }
+
   const forceInteractive = prompt === 'select_account' || prompt === 'login';
-  if (sessionUser && !forceInteractive) {
-    issueCodeAndRedirect(reply, ctx, v, sessionUser);
+  if (session && !forceInteractive) {
+    if (sessionNeedsMfa && mfaPolicy) {
+      const outcome = await startHostedMfa(
+        hostedMfaDeps(request, ctx),
+        hostedMfaBase(request, ctx, tenant, v, ctx.signer.sign(validatedToState(v))),
+        session.user,
+        mfaPolicy,
+        [...new Set([...session.amr, 'mfa'])],
+      );
+      finishMfa(request, reply, ctx, v, outcome);
+      return;
+    }
+    issueCodeAndRedirect(reply, ctx, v, session.user, session.authTime, undefined, session.amr);
+    return;
+  }
+
+  // `domain_hint` naming one of the flow's identity providers skips the picker.
+  const hinted = matchDomainHint(idpsForApp(ctx.config, v.app.appId), v.domainHint);
+  if (hinted) {
+    const signed = ctx.signer.sign(validatedToState(v));
+    void reply
+      .header('cache-control', 'no-store')
+      .redirect(`${simulatePath(tenant, hinted.id)}?state=${encodeURIComponent(signed)}`, 302);
     return;
   }
 
@@ -498,12 +691,12 @@ function handleInitialAuthorize(
 }
 
 /** Handle the interactive sign-in submission (POST carrying the signed `__el_state` field). */
-function handleSignInSubmit(
+async function handleSignInSubmit(
   request: FastifyRequest,
   reply: FastifyReply,
   ctx: AuthorizeContext,
   body: Record<string, unknown>,
-): void {
+): Promise<void> {
   const tenant = (request.params as { tenant?: string }).tenant ?? ctx.config.tenantId;
   const signed = getParam(body, SIGNIN_FIELDS.state);
   const state = signed ? ctx.signer.verify(signed) : undefined;
@@ -541,11 +734,60 @@ function handleSignInSubmit(
 
   const v = stateToValidated(state, app);
 
+  // The MFA challenge page posts back with its own signed state; it only applies to apps whose
+  // user flow requires MFA (otherwise the marker is ignored and the POST is handled as a sign-in).
+  const mfaPolicy = mfaPolicyFor(ctx.config, app.appId);
+  if (mfaPolicy && getParam(body, MFA_FIELDS.mfa) !== undefined) {
+    const outcome = await runHostedMfaStep(
+      hostedMfaDeps(request, ctx),
+      hostedMfaBase(request, ctx, tenant, v, signed as string),
+      mfaPolicy,
+      body,
+    );
+    finishMfa(request, reply, ctx, v, outcome);
+    return;
+  }
+
+  // Self-service steps carry a flow marker; a marker for an unknown or disabled flow is ignored
+  // and sign-in is simply re-rendered (no state change). Device-code approval pages never offer
+  // these flows (they do not pass the link options to the renderers).
+  const flow = getParam(body, SS_FIELDS.flow);
+  if (flow === EMAIL_OTP_FLOW && usesEmailOtp(ctx.config, app.appId)) {
+    const outcome = await runEmailOtpStep(
+      {
+        store: ctx.store,
+        signer: ctx.otpSigner,
+        codes: ctx.otpCodes,
+        now: Date.now,
+        deliver: request.server.codeDelivery.deliverCode,
+      },
+      selfServiceBase(request, ctx, tenant, v, signed as string),
+      body,
+      '',
+    );
+    if (outcome.kind === 'html') sendHtml(reply, outcome.status, outcome.html);
+    else if (outcome.kind === 'signedIn') {
+      completeSignIn(request, reply, ctx, v, outcome.user, undefined, AMR_OTP);
+    }
+    return;
+  }
+  if (flow !== undefined) {
+    await handleSelfService(request, reply, ctx, tenant, v, signed as string, body);
+    return;
+  }
+
+  // An emailOtp app signs in with the e-mail code only (native authentication forces `oob` too):
+  // a posted password or picker selection never completes the sign-in, the e-mail page is shown.
+  if (usesEmailOtp(ctx.config, app.appId)) {
+    renderSignIn(request, reply, ctx, tenant, v);
+    return;
+  }
+
   let user: User | undefined;
   if (ctx.config.requirePassword) {
     const username = getParam(body, SIGNIN_FIELDS.username) ?? '';
     const password = getParam(body, SIGNIN_FIELDS.password) ?? '';
-    const candidate = ctx.store.users.getByUpn(username);
+    const candidate = ctx.store.users.findBySignInName(username);
     if (
       !candidate ||
       !candidate.accountEnabled ||
@@ -577,11 +819,95 @@ function handleSignInSubmit(
     user = candidate;
   }
 
-  // Create the SSO session + cookie, then issue the code.
+  if (mfaPolicy) {
+    const outcome = await startHostedMfa(
+      hostedMfaDeps(request, ctx),
+      hostedMfaBase(request, ctx, tenant, v, signed as string),
+      user,
+      mfaPolicy,
+      [...(ctx.config.requirePassword ? AMR_PASSWORD_MFA : AMR_MFA_ONLY)],
+    );
+    finishMfa(request, reply, ctx, v, outcome);
+    return;
+  }
+
+  completeSignIn(
+    request,
+    reply,
+    ctx,
+    v,
+    user,
+    undefined,
+    ctx.config.requirePassword ? AMR_PASSWORD : undefined,
+  );
+}
+
+function hostedMfaDeps(request: FastifyRequest, ctx: AuthorizeContext): HostedMfaDeps {
+  return {
+    store: ctx.store,
+    config: ctx.config,
+    signer: ctx.mfaSigner,
+    codes: ctx.mfaCodes,
+    now: Date.now,
+    deliver: request.server.codeDelivery.deliverCode,
+  };
+}
+
+function hostedMfaBase(
+  request: FastifyRequest,
+  ctx: AuthorizeContext,
+  tenant: string,
+  v: ValidatedAuthorize,
+  signedState: string,
+): HostedMfaBase {
+  return {
+    actionPath: `/${tenant}/${TENANT_ENDPOINTS.authorize}`,
+    signedState,
+    appName: v.app.displayName,
+    continueTo: v.redirectUri,
+    tenantId: ctx.config.tenantId,
+    issuer: ctx.issuer,
+    clientId: v.app.appId,
+    locale: primaryLanguageTag(request.headers['accept-language']),
+    clientIp: request.ip,
+    correlationId: correlationId(request),
+  };
+}
+
+/** Turn an MFA outcome into a response: the challenge/error page, or the completed sign-in. */
+function finishMfa(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  ctx: AuthorizeContext,
+  v: ValidatedAuthorize,
+  outcome: HostedMfaOutcome,
+): void {
+  if (outcome.kind === 'html') {
+    sendHtml(reply, outcome.status, outcome.html);
+    return;
+  }
+  completeSignIn(request, reply, ctx, v, outcome.user, undefined, outcome.amr);
+}
+
+/**
+ * Complete an interactive sign-in for `user`: create the SSO session + cookie, remember the account
+ * on this device and issue the authorization code to the validated redirect URI. Shared by the
+ * normal sign-in and the self-service flows.
+ */
+function completeSignIn(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  ctx: AuthorizeContext,
+  v: ValidatedAuthorize,
+  user: User,
+  idp?: string,
+  amr?: readonly string[],
+): void {
   const now = Math.floor(Date.now() / 1000);
   const session = ctx.store.sessions.create({
     userId: user.id,
     expiresAt: now + SESSION_LIFETIME_SECONDS,
+    ...(amr ? { amr } : {}),
   });
   void reply.setCookie(SESSION_COOKIE, session.id, {
     httpOnly: true,
@@ -595,7 +921,73 @@ function handleSignInSubmit(
   // Set after the session cookie so the session cookie stays the primary `Set-Cookie`.
   rememberRecentUpn(request, reply, user.userPrincipalName);
 
-  issueCodeAndRedirect(reply, ctx, v, user);
+  issueCodeAndRedirect(reply, ctx, v, user, now, idp, amr);
+}
+
+/** Run one self-service step and turn its outcome into a response. */
+async function handleSelfService(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  ctx: AuthorizeContext,
+  tenant: string,
+  v: ValidatedAuthorize,
+  signedState: string,
+  body: Record<string, unknown>,
+): Promise<void> {
+  // Unknown flows, and flows that are switched off, re-render sign-in with no state change.
+  const flow = getParam(body, SS_FIELDS.flow);
+  const enabled =
+    (flow === 'signup' && ctx.config.selfServiceSignUp) ||
+    (flow === 'reset' && isPasswordResetEnabled(ctx.config));
+  if (!enabled) {
+    renderSignIn(request, reply, ctx, tenant, v);
+    return;
+  }
+  const base: SelfServiceBase = {
+    actionPath: `/${tenant}/${TENANT_ENDPOINTS.authorize}`,
+    signedState,
+    appName: v.app.displayName,
+    continueTo: v.redirectUri,
+    tenantId: ctx.config.tenantId,
+    issuer: ctx.issuer,
+    clientId: v.app.appId,
+    locale: primaryLanguageTag(request.headers['accept-language']),
+    clientIp: request.ip,
+    correlationId: correlationId(request),
+  };
+  const outcome = await runSelfServiceStep(
+    {
+      store: ctx.store,
+      config: ctx.config,
+      signer: ctx.ssSigner,
+      codes: ctx.ssCodes,
+      now: Date.now,
+      deliver: request.server.codeDelivery.deliverCode,
+      attributeCollection: request.server.attributeCollection,
+    },
+    base,
+    body,
+    v.loginHint ?? '',
+    flow,
+  );
+  switch (outcome.kind) {
+    case 'html':
+      sendHtml(reply, outcome.status, outcome.html);
+      return;
+    case 'signedIn':
+      completeSignIn(request, reply, ctx, v, outcome.user);
+      return;
+    case 'signIn':
+      renderSignIn(
+        request,
+        reply,
+        ctx,
+        tenant,
+        { ...v, loginHint: outcome.hint },
+        { username: outcome.hint },
+      );
+      return;
+  }
 }
 
 /**
@@ -608,27 +1000,41 @@ export function registerAuthorizeRoutes(app: FastifyInstance): void {
     config: app.config,
     tokenService: app.tokenService,
     signer: createAuthStateSigner(),
+    ssSigner: createSignedStateSigner<SelfServiceState>(),
+    otpSigner: createSignedStateSigner<EmailOtpState>(),
+    mfaSigner: createSignedStateSigner<MfaState>(),
+    mfaCodes: createMfaCodeLedger(),
+    otpCodes: createMfaCodeLedger(),
+    ssCodes: createMfaCodeLedger(() => Date.now()),
     issuer: buildIssuer(app.config),
   };
   const guard = { preHandler: tenantGuard('oauth') };
 
+  registerFederationRoutes(app, {
+    signer: ctx.signer,
+    complete: (request, reply, state, user, idp) => {
+      const client = ctx.store.apps.getByAppId(state.clientId);
+      if (!client) return;
+      completeSignIn(request, reply, ctx, stateToValidated(state, client), user, idp);
+    },
+  });
+
   app.get(
     tenantRoute(TENANT_ENDPOINTS.authorize),
     guard,
-    (request: FastifyRequest, reply: FastifyReply): void => {
-      handleInitialAuthorize(request, reply, ctx, request.query as ParamSource);
-    },
+    (request: FastifyRequest, reply: FastifyReply): Promise<void> =>
+      handleInitialAuthorize(request, reply, ctx, request.query as ParamSource),
   );
 
   app.post(
     tenantRoute(TENANT_ENDPOINTS.authorize),
     guard,
-    (request: FastifyRequest, reply: FastifyReply): void => {
+    async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const body = (request.body ?? {}) as Record<string, unknown>;
       if (typeof body[SIGNIN_FIELDS.state] === 'string') {
-        handleSignInSubmit(request, reply, ctx, body);
+        await handleSignInSubmit(request, reply, ctx, body);
       } else {
-        handleInitialAuthorize(request, reply, ctx, body);
+        await handleInitialAuthorize(request, reply, ctx, body);
       }
     },
   );

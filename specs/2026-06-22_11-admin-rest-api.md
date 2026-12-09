@@ -21,6 +21,7 @@ An unauthenticated, JSON, zod-validated CRUD API under `/admin/api` over the [#2
 - Group membership management; app redirect-URI / secret / exposed-scope / app-role sub-resources.
 - `POST /admin/api/seed`, `POST /admin/api/reset`.
 - `GET /admin/api/health`.
+- `GET /admin/api/outbox[?to=]` (added later, see below).
 - A single consistent admin error envelope, zod request validation, and offset pagination on list endpoints.
 
 ### Out of scope
@@ -101,7 +102,7 @@ An unauthenticated, JSON, zod-validated CRUD API under `/admin/api` over the [#2
 | POST | `/admin/api/apps` | AppCreate | `201` App |
 | GET | `/admin/api/apps/{id}` | – | `200` App (with sub-collections) |
 | PATCH | `/admin/api/apps/{id}` | AppPatch | `200` App |
-| DELETE | `/admin/api/apps/{id}` | – | `204` (cascades sub-resources) |
+| DELETE | `/admin/api/apps/{id}` | – | `204` (cascades sub-resources; also removes the app's authorization codes, refresh tokens and device codes) |
 
 **App** (response):
 ```jsonc
@@ -110,6 +111,7 @@ An unauthenticated, JSON, zod-validated CRUD API under `/admin/api` over the [#2
   "displayName": "Sample SPA",
   "isConfidential": false,
   "appIdUri": "api://<app_id>" ,        // null if unset
+  "requestedAccessTokenVersion": null,  // 1, 2 or null (unset); see the addendum below
   "redirectUris": [ { "id", "uri", "type" } ],
   "exposedScopes": [ { "id", "value", "adminConsentDisplayName", "isEnabled" } ],
   "appRoles": [ { "id", "value", "displayName", "allowedMemberTypes": ["Application"], "isEnabled" } ],
@@ -118,6 +120,8 @@ An unauthenticated, JSON, zod-validated CRUD API under `/admin/api` over the [#2
 }
 ```
 **AppCreate:** `{ displayName: string(min1), isConfidential?: bool=false, appIdUri?: string, redirectUris?: [{ uri: url, type?: 'web'|'spa'|'native' }] }`. `app_id` is server-generated. A non-null `appIdUri` MUST be **unique** across apps (duplicate → `409 conflict`) so client-credentials `.default` resolution ([#8](2026-06-22_08-client-credentials.md)) is unambiguous. **AppPatch:** `{ displayName?, isConfidential?, appIdUri? }` (sub-collections are managed via the sub-resource endpoints below, not PATCH); changing `appIdUri` to a value already used by another app → `409 conflict`.
+
+> **Addendum — `requestedAccessTokenVersion`.** The App DTO carries `requestedAccessTokenVersion` (`1`, `2` or `null`, the manifest's `api.requestedAccessTokenVersion`; `src/admin/dto.ts`) and `AppPatch` accepts it (`1`, `2` or `null`; any other value → `400 validation_error`; `src/admin/schemas.ts`). It decides the `aud` of client-credentials tokens issued for the app as the resource (see the [token configuration docs](../docs/token-configuration.md#access-token-version-and-aud)); `null` keeps the default behaviour. `AppPatch` also accepts the token-configuration fields `optionalClaims`, `groupMembershipClaims` and `groupOverageLimit`.
 
 **App sub-resources:**
 | Method | Path | Body | Success | Notes |
@@ -147,6 +151,7 @@ The server generates a high-entropy secret, stores only its hash + a `hint` (fir
 | POST | `/admin/api/reset` | `{ reseed?: bool=true, resetKeys?: bool=false }` | `200 { reset: true, reseeded: bool }` |
 | GET | `/admin/api/health` | – | `200` (same JSON as `/health`, per [#1](2026-06-22_01-server-config-tls-foundation.md)) |
 - `seed`: applies the deterministic seed when the DB has no tenant (`{ seeded: true }`); a no-op when a tenant already exists and `force` is false (`{ seeded: false }`). `force:true` runs an **idempotent skip-existing** seed (insert rows that are missing, skip those already present by PK/unique key) — it never raises a conflict on the fixed seed GUIDs and never deletes data. *(This requires [#2](2026-06-22_02-sqlite-store-schema-seed.md)'s `seed.ts` to expose an idempotent/skip-existing mode, e.g. `INSERT OR IGNORE`; recorded as an amendment to #2's seed contract. `force` does NOT call `reset` and is non-destructive.)*
+- `seed` and `reset` with a directory file (`SEED_FILE`): the file is applied on every `seed` call (idempotent, pruning entities removed from the file) even without `force`. When the file cannot be applied because a declared entity clashes with a row the file does not own (for example a declared scope id already used by another app), both answer `409 conflict` (`DirectoryConflictError` mapped in `src/admin/routes.system.ts`), the message naming the clashing entity, and the database is left unchanged (the apply is atomic).
 - `reset`: delegates to `store.reset({ reseed, resetKeys })` ([#2](2026-06-22_02-sqlite-store-schema-seed.md)). It empties the runtime **data** tables (codes, refresh tokens, sessions, users, groups, group_members, apps + sub-tables) within a transaction but **preserves the `tenants` row and the active `signing_keys` row(s)** when `resetKeys=false` — this is required because `signing_keys.tenant_id` and other rows FK-reference `tenants.id`, so the tenant must not be deleted. With `resetKeys=true`, signing keys are regenerated (new `kid`). After emptying, the seed is re-applied (skip-existing) when `reseed` is true. The active signing key `kid` is stable across a default reset.
 
 ---
@@ -183,6 +188,14 @@ Creates/updates/deletes rows across `users`, `groups`, `group_members`, `app_reg
 - **Assumption:** the admin API is **unauthenticated** (locked decision); the README security disclaimer covers this. It binds to the same (default loopback) origin as everything else.
 - **Assumption:** secrets/passwords are write-only over the API — never read back in plaintext (show-once for secrets; `hasPassword` boolean for users).
 - **Assumption:** offset pagination (`top`/`skip`) is sufficient; no OData `$filter` (a simple `search` substring is provided for users/groups/apps).
+### Outbox
+
+| Method | Path | Query | Success |
+|---|---|---|---|
+| GET | `/admin/api/outbox` | `to?` (non-empty; case-insensitive exact match on the recipient) | `200 { value: OutboxEntry[] }` |
+
+`OutboxEntry`: `{ id, createdAt, requestType: "signUp" | "signIn" | "passwordReset", channel: "email", to, code, clientId, surface: "native" | "hosted" }`. Newest first, the last 100, in memory only (a restart empties it). It lists the one-time codes the emulator "sent" through the shared code-delivery seam (native authentication, hosted sign-up, password reset, e-mail OTP sign-in and MFA) and is registered whether or not native authentication is on (`src/admin/routes.outbox.ts`). With the OnOtpSend callout configured an entry exists only when the callout succeeded. Like the rest of the admin API it is unauthenticated (development only).
+
 - **Assumption:** server generates all entity IDs; client-supplied IDs are ignored (prevents collisions and keeps determinism).
 
 ---
@@ -197,7 +210,8 @@ Creates/updates/deletes rows across `users`, `groups`, `group_members`, `app_reg
 7. **Seed (integration):** `POST /admin/api/seed` on an empty DB seeds the fixed GUIDs (`{ seeded: true }`); a second call without `force` is a no-op (`{ seeded: false }`).
 8. **Reset (integration):** `POST /admin/api/reset { reseed:true }` empties the data tables then restores the seed, and preserves the `tenants` row and the active signing key `kid` (unless `resetKeys:true`); no FK violation occurs (foreign_keys=ON).
 9. **New app can sign in (integration/e2e — regression, requires #6):** an app created via the API (with a redirect URI + public client) is immediately usable in the Authorization Code flow (#6) — proving the portal/admin → working-app path (global-spec §15 criterion 6). *(This criterion is verified once #6 has landed; it is a cross-feature regression check, not a blocker on #11's own unit/integration DoD, which only depends on #2.)*
-10. **Error envelope consistency (integration):** every error path returns the admin error envelope (`{ error: { code, message, ... } }`), never a raw stack or SPA HTML, with the documented HTTP status.
+10. **Outbox, access-token version, seed conflict (integration):** `GET /admin/api/outbox?to=<address>` lists a code sent to that address (`test/integration/native-auth.test.ts`), and `/admin/api/outbox` answers an empty list when nothing was sent; `PATCH /apps/{id}` with `requestedAccessTokenVersion` `1`, `2` and `null` round-trips and any other value is rejected (`test/integration/admin-api.test.ts`); with a directory file, `POST /admin/api/seed` answers `409 conflict` when a declared entity clashes with a foreign row and leaves the database unchanged (`test/integration/directory-seed.test.ts`).
+11. **Error envelope consistency (integration):** every error path returns the admin error envelope (`{ error: { code, message, ... } }`), never a raw stack or SPA HTML, with the documented HTTP status.
 
 ---
 

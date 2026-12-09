@@ -11,10 +11,10 @@ export interface OAuthErrorBody {
   error_description?: string;
 }
 
-/** Whether a request path is under the OAuth surface (drives error body shape). */
+/** Whether a request path is under the OAuth surface (drives error body shape), native auth included. */
 function isOAuthPath(url: string): boolean {
   const path = url.split('?')[0] ?? url;
-  return /\/oauth2\/v2\.0\//.test(path);
+  return /\/(oauth2\/v2\.0|signup\/v1\.0|resetpassword\/v1\.0)\//.test(path);
 }
 
 /** Send a JSON 404 (used by prefixed not-found handlers — never returns SPA HTML). */

@@ -55,10 +55,14 @@ Silent token renewal: a client that received a `refresh_token` (because `offline
 | Missing `refresh_token`/`client_id`/malformed body | `invalid_request` | 400 |
 | Unknown / expired / revoked refresh token | `invalid_grant` | 400 |
 | **Reused (already-rotated) refresh token** | `invalid_grant` | 400 (+ family revoked, see flow) |
+| **User disabled** (`accountEnabled=false`) | `invalid_grant`, `error_codes [50057]`, `AADSTS50057: The user account is disabled.` | 400 (token **not** consumed) |
+| **User deleted** (token row orphaned) | `invalid_grant`, `error_codes [50034]`, `AADSTS50034: The user account does not exist in this directory.` | 400 (token **not** consumed) |
 | `client_id` does not match the token's bound app | `invalid_grant` | 400 |
 | Requested `scope` not a subset of the original grant | `invalid_scope` | 400 |
 | Bad/missing secret for a confidential client; public client sends a secret | `invalid_client` | 401 |
 | Unsupported tenant alias | `invalid_request` | 400 |
+
+> **Addendum — account checks.** On every redemption the grant re-checks the token's user (`src/tokens/refresh.ts`, reported by `src/identity/token.ts`): after the reuse, expiry and `client_id` binding checks and **before** rotation and scope narrowing, a missing user is rejected with `AADSTS50034` and a disabled user with `AADSTS50057`. The check precedes rotation, so a rejected redemption neither revokes the presented token nor issues a successor; re-enabling the user makes the same token redeemable again. The authorization-code grant (`src/identity/token.ts`) and the device-code grant (`src/identity/deviceCode.ts`) reject a missing or disabled user with the same codes and texts (see [#6](2026-06-22_06-auth-code-pkce-signin.md) criterion 12 and [#15](2026-06-24_15-device-code-flow.md) criterion 20); unlike refresh, their code is already consumed.
 
 The JSON body matches #6's shape (`error`, `error_description`, `error_codes[]`, `timestamp`, `trace_id`, `correlation_id`). `error_codes` for reuse/expiry: best-effort AADSTS-style (`70008` family for expired/invalid grant).
 
@@ -136,7 +140,7 @@ Reads/rotates `refresh_tokens` (insert new, revoke old/family) via [#5](2026-06-
 9. **Concurrency atomicity (integration):** two concurrent redemptions of the same valid refresh token result in exactly one `200` (with a successor) and one `invalid_grant`; only one successor row exists (no double-mint), and the reuse path revokes the family.
 10. **Token conformance (token-conformance):** the refreshed `access_token`/`id_token` verify against the live JWKS with correct `iss`/`aud`/`scp`/`ver`; `client_info` decodes to `{uid:oid, utid:tenantId}`.
 11. **Real-MSAL e2e (`npm run test:e2e`):** extends #6's Authorization Code + PKCE e2e — after sign-in, force an access-token expiry and call `acquireTokenSilent`; MSAL exchanges its refresh token at `/token` and receives a JWKS-verifiable access token (and a rotated refresh token), all from cache identity built on `client_info`. Asserted for both `@azure/msal-browser` (headless) and `@azure/msal-node`.
-
+12. **Disabled or deleted user (integration, `test/integration/refresh-token.test.ts`):** a refresh token whose user is disabled → `400 invalid_grant` with `error_codes [50057]` and no tokens; re-enabling the user lets the same token redeem (`200`), proving it was not consumed. A token whose user row is gone → `400 invalid_grant` with `error_codes [50034]`; the token row is not revoked and has no successor.
 ---
 
 ## Open questions

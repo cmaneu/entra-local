@@ -385,6 +385,227 @@ describe('Logout redirect validation (criterion 7)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// LOGOUT_REDIRECT (spec 2026-12-05_40-external-id-logout-redirect) — validated post_logout_redirect_uri → 302
+// ---------------------------------------------------------------------------
+describe('Logout redirect flag (LOGOUT_REDIRECT, spec 2026-12-05_40-external-id-logout-redirect)', () => {
+  function logout(app: TestApp, query: Record<string, string>, cookie?: string) {
+    return app.inject({
+      method: 'GET',
+      url: `${LOGOUT_PATH}?${new URLSearchParams(query).toString()}`,
+      ...(cookie ? { headers: { cookie } } : {}),
+    });
+  }
+
+  /** An unsigned JWT-shaped hint (the endpoint does not verify the signature). */
+  function fakeHint(claims: Record<string, unknown>): string {
+    const enc = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
+    return `${enc({ alg: 'none' })}.${enc(claims)}.`;
+  }
+
+  async function expectSessionCleared(res: { headers: Record<string, unknown> }, sid: string) {
+    expect(ctx.app.store.sessions.get(sid)).toBeUndefined();
+    const setCookie = res.headers['set-cookie'];
+    const cookieStr = Array.isArray(setCookie) ? setCookie.join(';') : String(setCookie ?? '');
+    expect(cookieStr).toContain('el_session=');
+  }
+
+  it('flag off (default): validated URI still renders the page with a return link', async () => {
+    ctx = await buildTestApp();
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(
+      ctx,
+      { post_logout_redirect_uri: REDIRECT, client_id: SPA, state: 's1' },
+      tokens.cookie,
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(extractReturnToApplicationLink(res.body)).toBeTruthy();
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+
+  it('flag off: an id_token_hint whose aud is unknown but azp is known is not resolved', async () => {
+    ctx = await buildTestApp();
+    const res = await logout(ctx, {
+      post_logout_redirect_uri: REDIRECT,
+      id_token_hint: fakeHint({ aud: 'unknown-aud', azp: SPA }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).not.toContain('Return to application');
+  });
+
+  it('flag on + client_id match → 302 with state appended, session cleared', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(
+      ctx,
+      { post_logout_redirect_uri: REDIRECT, client_id: SPA, state: 'xyz-123' },
+      tokens.cookie,
+    );
+    expect(res.statusCode).toBe(302);
+    const loc = new URL(res.headers.location as string);
+    expect(`${loc.origin}${loc.pathname}`.replace(/\/$/, '')).toBe(REDIRECT);
+    expect(loc.searchParams.get('state')).toBe('xyz-123');
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+
+  it('flag on + no state → 302 without a state param', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const res = await logout(ctx, { post_logout_redirect_uri: REDIRECT, client_id: SPA });
+    expect(res.statusCode).toBe(302);
+    expect(new URL(res.headers.location as string).searchParams.has('state')).toBe(false);
+  });
+
+  it('flag on + id_token_hint (aud) match without client_id → 302, session cleared', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(
+      ctx,
+      { post_logout_redirect_uri: REDIRECT, id_token_hint: tokens.idToken },
+      tokens.cookie,
+    );
+    expect(res.statusCode).toBe(302);
+    expect((res.headers.location as string).startsWith(REDIRECT)).toBe(true);
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+
+  it('flag on + id_token_hint azp match (aud not an app) → 302', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const res = await logout(ctx, {
+      post_logout_redirect_uri: REDIRECT,
+      id_token_hint: fakeHint({ aud: 'https://graph.microsoft.com', azp: SPA }),
+    });
+    expect(res.statusCode).toBe(302);
+  });
+
+  it('flag on + unregistered URI → signed-out page, session cleared', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(
+      ctx,
+      { post_logout_redirect_uri: 'https://evil.example/callback', client_id: SPA },
+      tokens.cookie,
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(res.body).not.toContain('Return to application');
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+
+  it('flag on + no client identified + URI registered by any app → 302 (msal-browser shape), session cleared', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(
+      ctx,
+      { post_logout_redirect_uri: REDIRECT, logout_hint: 'alice@entralocal.dev', state: 's2' },
+      tokens.cookie,
+    );
+    expect(res.statusCode).toBe(302);
+    const loc = new URL(res.headers.location as string);
+    expect(`${loc.origin}${loc.pathname}`.replace(/\/$/, '')).toBe(REDIRECT);
+    expect(loc.searchParams.get('state')).toBe('s2');
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+
+  it('flag on + no client identified + unknown URI → signed-out page', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const res = await logout(ctx, { post_logout_redirect_uri: 'https://evil.example/callback' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(res.body).not.toContain('Return to application');
+  });
+
+  it('flag on + unresolvable id_token_hint + registered URI → tenant-wide 302', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const res = await logout(ctx, { post_logout_redirect_uri: REDIRECT, id_token_hint: 'garbage' });
+    expect(res.statusCode).toBe(302);
+  });
+
+  it('flag on + client identified → no fallback to other apps URIs', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    // REDIRECT belongs to the SPA app; claim a different (real) client that does not own it.
+    const other = ctx.app.store.apps.list().find((a) => a.appId !== SPA);
+    expect(other).toBeDefined();
+    const res = await logout(ctx, {
+      post_logout_redirect_uri: REDIRECT,
+      client_id: (other as { appId: string }).appId,
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+  });
+
+  it('flag on + explicit unknown client_id → signed-out page (no tenant-wide fallback)', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const res = await logout(ctx, {
+      post_logout_redirect_uri: REDIRECT,
+      client_id: 'not-a-known-client',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(res.body).not.toContain('Return to application');
+  });
+
+  it('flag on + hint with known aud and known azp → aud wins (azp ignored)', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    // aud = daemon app (does not own REDIRECT), azp = SPA (owns it): aud wins → no redirect.
+    const res = await logout(ctx, {
+      post_logout_redirect_uri: REDIRECT,
+      id_token_hint: fakeHint({ aud: SEED.appDaemonId, azp: SPA }),
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+  });
+
+  it('flag on + registered URI with its own query and fragment → state inserted before #', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const uri = 'https://app.example/after?x=1#frag';
+    ctx.app.store.apps.addRedirectUri(SPA, uri, 'spa');
+    const res = await logout(ctx, { post_logout_redirect_uri: uri, client_id: SPA, state: 's9' });
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe('https://app.example/after?x=1&state=s9#frag');
+  });
+
+  it('empty client_id= : flag off is treated as given (hint ignored), flag on = no client', async () => {
+    const query = {
+      post_logout_redirect_uri: REDIRECT,
+      client_id: '',
+      id_token_hint: fakeHint({ aud: SPA }),
+    };
+    ctx = await buildTestApp();
+    const off = await logout(ctx, query);
+    expect(off.statusCode).toBe(200);
+    expect(off.body).not.toContain('Return to application');
+    await ctx.close();
+
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const on = await logout(ctx, query);
+    expect(on.statusCode).toBe(302);
+    // No hint either → tenant-wide for flag on.
+    const onNoHint = await logout(ctx, { post_logout_redirect_uri: REDIRECT, client_id: '' });
+    expect(onNoHint.statusCode).toBe(302);
+  });
+
+  it('flag off + no client identified → signed-out page (no tenant-wide match)', async () => {
+    ctx = await buildTestApp();
+    const res = await logout(ctx, { post_logout_redirect_uri: REDIRECT });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(res.body).not.toContain('Return to application');
+  });
+
+  it('flag on + registered non-http(s) URI → signed-out page', async () => {
+    ctx = await buildTestApp({ logoutRedirect: true });
+    const uri = 'myapp://auth/logout';
+    ctx.app.store.apps.addRedirectUri(SPA, uri, 'spa');
+    const tokens = await signInAndToken(ctx);
+    const res = await logout(ctx, { post_logout_redirect_uri: uri, client_id: SPA }, tokens.cookie);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers.location).toBeUndefined();
+    expect(res.body).not.toContain('Return to application');
+    await expectSessionCleared(res, tokens.sessionId);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Criterion 8 — logout idempotency
 // ---------------------------------------------------------------------------
 describe('Logout idempotent (criterion 8)', () => {

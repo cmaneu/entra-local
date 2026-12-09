@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from '../db.js';
 import type { Group, GroupUpdate, NewGroup, User } from '../types.js';
 import type { Clock, Row } from '../util.js';
-import { asBool, escapeLike, optStr, reqNum, reqStr } from '../util.js';
-import type { ListOptions } from './users.js';
+import { escapeLike, optStr, reqNum, reqStr } from '../util.js';
+import { mapUser, type ListOptions } from './users.js';
 
 function mapGroup(row: Row): Group {
   return {
@@ -11,21 +11,6 @@ function mapGroup(row: Row): Group {
     tenantId: reqStr(row, 'tenant_id'),
     displayName: reqStr(row, 'display_name'),
     description: optStr(row, 'description'),
-    createdAt: reqNum(row, 'created_at'),
-  };
-}
-
-function mapUser(row: Row): User {
-  return {
-    id: reqStr(row, 'id'),
-    tenantId: reqStr(row, 'tenant_id'),
-    userPrincipalName: reqStr(row, 'user_principal_name'),
-    displayName: reqStr(row, 'display_name'),
-    givenName: optStr(row, 'given_name'),
-    surname: optStr(row, 'surname'),
-    mail: optStr(row, 'mail'),
-    accountEnabled: asBool(row, 'account_enabled'),
-    hasPassword: row.password_hash != null,
     createdAt: reqNum(row, 'created_at'),
   };
 }

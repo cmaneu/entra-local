@@ -31,6 +31,11 @@ authority.
   `entra-local hosts --apply` once (or target the loopback compat origin) before pointing a client at
   the subdomains.
 
+**External ID authority forms.** With a directory file `tenant.domain` (see
+[External ID recipe](external-id-recipe.md)), `<origin>/<tenant.domain>` and `<origin>/<subdomain>.onmicrosoft.com`
+are accepted as the tenant segment too (the GUID issuer is unchanged). In External ID mode the discovery document
+adds the `ciamlogin.com` fields (`cloud_instance_name`, `msgraph_host`, ...) when the issuer host ends in `.ciamlogin.com` or the directory file declares any `userFlows`. The ciamlogin host is not accepted as the tenant segment (`<origin>/<label>.ciamlogin.com/...` answers 404; only the GUID, the domain forms and the literal aliases are), so list `<label>.ciamlogin.com` in `knownAuthorities`.
+
 ## Configuration matrix
 
 | Platform | Authority | Key settings | Cert trust |
@@ -50,6 +55,27 @@ passes when the authority uses the GUID.
 
 `x5c` is intentionally **omitted** from the JWKS — all four MSAL stacks verify RS256 from `n`/`e`/`kid`.
 (If a future validator ever hard-requires `x5c`, the fix lives in the JWKS construction of feature #3.)
+
+### Sign-out and `post_logout_redirect_uri`
+
+`logoutRedirect` / `pca.logout` send the browser to `<origin>/<tenantId>/oauth2/v2.0/logout` with
+`post_logout_redirect_uri` (`id_token_hint` only when the caller passes `idTokenHint`; never `client_id`). The emulator always clears its SSO session
+first. By default it then shows a "signed out" page with a "Return to application" link when the URI
+exactly matches one of the client's registered redirect URIs. Set **`LOGOUT_REDIRECT=true`** (or
+`"logoutRedirect": true` in the config file) to make it answer `302` to that URI instead, like Entra
+(`state` is appended when supplied). Requirements: the URI must be registered as a redirect URI, use
+`http`/`https`, and match exactly. `msal-browser` sends no `client_id`/`id_token_hint` on logout, so
+with the flag on a URI registered by **any** app in the tenant is accepted when no client is identified;
+when a client is identified (`client_id`, or `id_token_hint` `aud`/`azp`) only its own URIs match. With
+the flag off, only the identified-client rule applies (and only for the return link).
+
+## SSO session and silent requests
+
+The emulator keeps an SSO cookie (`el_session`) after an interactive sign-in, so `ssoSilent` and
+`acquireTokenSilent` fall back to `prompt=none` successfully and a second `acquireTokenPopup` /
+`loginRedirect` signs in without a page. With no session, `prompt=none` returns `login_required`
+(`AADSTS50058`), which MSAL surfaces as `InteractionRequiredAuthError`. `max_age`, `prompt=login` and
+`login_hint` behave as described in [sign-in-behaviour.md](sign-in-behaviour.md).
 
 ## Worked examples
 

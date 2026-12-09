@@ -35,7 +35,7 @@ describe('resolveClientCredentialScope', () => {
     }
   });
 
-  it('resolves an app_id_uri .default to aud=<uri string> + the resource app', () => {
+  it('resolves an app_id_uri .default to aud=<requested URI> by default + the resource app', () => {
     ts = buildTestStore();
     ts.store.seed();
     const r = resolveClientCredentialScope(`${DAEMON_URI}/.default`, CONFIG, ts.store);
@@ -44,6 +44,36 @@ describe('resolveClientCredentialScope', () => {
       expect(r.resolved.aud).toBe(DAEMON_URI);
       expect(r.resolved.resourceApp?.appId).toBe(DAEMON);
     }
+  });
+
+  it('an app with requestedAccessTokenVersion 2 gets the appId GUID as aud', () => {
+    ts = buildTestStore();
+    ts.store.seed();
+    ts.store.apps.update(DAEMON, { requestedAccessTokenVersion: 2 });
+    const r = resolveClientCredentialScope(`${DAEMON_URI}/.default`, CONFIG, ts.store);
+    expect(r.ok && r.resolved.aud).toBe(DAEMON);
+  });
+
+  it('an External ID directory (ciamlogin.com issuer) defaults to the GUID; version 1 overrides it', () => {
+    ts = buildTestStore();
+    ts.store.seed();
+    const ciam = { ...CONFIG, issuer: `https://contoso.ciamlogin.com/${CONFIG.tenantId}/v2.0` };
+    const guid = resolveClientCredentialScope(`${DAEMON_URI}/.default`, ciam, ts.store);
+    expect(guid.ok && guid.resolved.aud).toBe(DAEMON);
+    ts.store.apps.update(DAEMON, { requestedAccessTokenVersion: 1 });
+    const uri = resolveClientCredentialScope(`${DAEMON_URI}/.default`, ciam, ts.store);
+    expect(uri.ok && uri.resolved.aud).toBe(DAEMON_URI);
+  });
+
+  it('a directory file declaring user flows counts as External ID', () => {
+    ts = buildTestStore();
+    ts.store.seed();
+    const flows = {
+      ...CONFIG,
+      directory: { userFlows: [{ id: 'f' }] },
+    } as unknown as typeof CONFIG;
+    const r = resolveClientCredentialScope(`${DAEMON_URI}/.default`, flows, ts.store);
+    expect(r.ok && r.resolved.aud).toBe(DAEMON);
   });
 
   it('resolves a GUID app_id .default to aud=<guid> + the resource app', () => {

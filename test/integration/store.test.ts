@@ -39,7 +39,7 @@ function count(db: ReturnType<typeof openDatabase>, table: string): number {
 }
 
 describe('store plugin: migrations (criterion 1)', () => {
-  it('booting an empty DB creates all tables and records migration version 1', async () => {
+  it('booting an empty DB creates all tables and records all migration versions', async () => {
     const ctx = await buildTestApp();
     try {
       const db = ctx.app.store.db;
@@ -50,7 +50,7 @@ describe('store plugin: migrations (criterion 1)', () => {
           version: number;
         }[]
       ).map((r) => r.version);
-      expect(versions).toEqual([1, 2]);
+      expect(versions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     } finally {
       await ctx.close();
     }
@@ -61,7 +61,7 @@ describe('store plugin: migrations (criterion 1)', () => {
     const dbPath = join(TMP_DIR, `${randomUUID()}.db`);
     try {
       const db1 = openDatabase(dbPath);
-      expect(runMigrations(db1, () => 1)).toEqual([1, 2]);
+      expect(runMigrations(db1, () => 1)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
       db1.close();
 
       const db2 = openDatabase(dbPath);

@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config/loadConfig.js';
 import { createServer, type RunningServer } from '../../src/server.js';
 import { SEED } from '../../src/store/seed.js';
+import { commandWorks, getFreePort, runChild } from '../helpers/childProcess.js';
 
 /**
  * Cross-platform MSAL compatibility validation (feature #13).
@@ -33,61 +33,6 @@ const TENANT = '11111111-1111-1111-1111-111111111111';
 let server: RunningServer;
 let certPath: string;
 const certDir = join(TMP_DIR, `e2e-compat-${randomUUID()}`);
-
-interface ChildResult {
-  code: number | null;
-  stdout: string;
-  stderr: string;
-}
-
-/** Run a child process to completion, capturing stdout/stderr (never throws on non-zero exit). */
-function runChild(
-  command: string,
-  args: string[],
-  env: NodeJS.ProcessEnv,
-  cwd?: string,
-): Promise<ChildResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd,
-      env: { ...process.env, ...env },
-      shell: false,
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (c) => (stdout += c));
-    child.stderr.on('data', (c) => (stderr += c));
-    child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout, stderr }));
-  });
-}
-
-/** True when `command --version` (or the given probe args) runs and exits 0. */
-async function commandWorks(command: string, args: string[]): Promise<boolean> {
-  try {
-    const { code } = await runChild(command, args, {});
-    return code === 0;
-  } catch {
-    return false;
-  }
-}
-
-/** Free TCP port (probe → close → reuse). */
-function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    void import('node:net').then(({ createServer: createNetServer }) => {
-      const probe = createNetServer();
-      probe.on('error', reject);
-      probe.listen(0, '127.0.0.1', () => {
-        const addr = probe.address();
-        const port = addr && typeof addr === 'object' ? addr.port : 0;
-        probe.close(() => resolve(port));
-      });
-    });
-  });
-}
 
 beforeAll(async () => {
   const port = await getFreePort();

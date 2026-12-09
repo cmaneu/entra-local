@@ -21,7 +21,39 @@ export interface User {
   accountEnabled: boolean;
   /** Whether a password hash is set (the hash itself is never exposed). */
   hasPassword: boolean;
+  /**
+   * Extension attribute values keyed by short name (for example `Tier`, not
+   * `extension_<appId>_Tier`). Empty when none are set.
+   */
+  customAttributes: Record<string, CustomAttributeValue>;
   createdAt: number;
+}
+
+/** Value of a custom (extension) attribute: `string`, `boolean` or an `int64` as a JS number. */
+export type CustomAttributeValue = string | boolean | number;
+
+/**
+ * Sign-in identity types the emulator accepts. The single list every write path validates against
+ * (the database column carries no CHECK, so adding a type such as `federated` is a code change only).
+ */
+export const SIGN_IN_TYPES = ['emailAddress', 'userName', 'federated'] as const;
+
+export type SignInType = (typeof SIGN_IN_TYPES)[number];
+
+export function isSignInType(value: unknown): value is SignInType {
+  return typeof value === 'string' && (SIGN_IN_TYPES as readonly string[]).includes(value);
+}
+
+/** A sign-in identity of a user (Graph `objectIdentity`). */
+export interface UserIdentity {
+  signInType: SignInType;
+  issuer: string;
+  issuerAssignedId: string;
+}
+
+/** An account whose only identities are federated (it signs in at an external provider). */
+export function isFederatedOnly(identities: readonly UserIdentity[]): boolean {
+  return identities.length > 0 && identities.every((i) => i.signInType === 'federated');
 }
 
 export interface NewUser {
@@ -35,7 +67,10 @@ export interface NewUser {
   mail?: string | null;
   /** Plaintext password; hashed before storage. */
   password?: string | null;
+  /** Pre-computed `hashPassword` output, stored as is; wins over `password`. */
+  passwordHash?: string | null;
   accountEnabled?: boolean;
+  customAttributes?: Record<string, CustomAttributeValue>;
 }
 
 export interface UserUpdate {
@@ -47,6 +82,15 @@ export interface UserUpdate {
   /** Plaintext password; hashed before storage. `null` clears the password. */
   password?: string | null;
   accountEnabled?: boolean;
+  /** Replaces all custom attribute values (an empty object clears them). */
+  customAttributes?: Record<string, CustomAttributeValue>;
+}
+
+/** Soft-deleted directory object bookkeeping (no profile data is kept). */
+export interface DeletedItem {
+  id: string;
+  kind: string;
+  deletedAt: number;
 }
 
 export interface Group {
@@ -81,8 +125,13 @@ export interface AppRegistration {
   groupMembershipClaims: GroupMembershipClaims;
   /** Per-app override of the global group overage limit; `null` uses the configured default. */
   groupOverageLimit: number | null;
+  /** `requestedAccessTokenVersion`: 1, 2 or `null` (not set: see `effectiveAccessTokenVersion`). */
+  requestedAccessTokenVersion: AccessTokenVersion | null;
   createdAt: number;
 }
+
+/** Access-token version an app asks for (Entra `api.requestedAccessTokenVersion`). */
+export type AccessTokenVersion = 1 | 2;
 
 /** A single optional claim entry (Entra `optionalClaims.{idToken,accessToken}[]` shape). */
 export interface OptionalClaim {
@@ -131,6 +180,7 @@ export interface NewApp {
   optionalClaims?: OptionalClaimsConfig;
   groupMembershipClaims?: GroupMembershipClaims;
   groupOverageLimit?: number | null;
+  requestedAccessTokenVersion?: AccessTokenVersion | null;
 }
 
 export interface AppUpdate {
@@ -140,6 +190,7 @@ export interface AppUpdate {
   optionalClaims?: OptionalClaimsConfig;
   groupMembershipClaims?: GroupMembershipClaims;
   groupOverageLimit?: number | null;
+  requestedAccessTokenVersion?: AccessTokenVersion | null;
 }
 
 export interface ScopeUpdate {
@@ -257,6 +308,14 @@ export interface AuthCode {
   codeChallenge: string | null;
   codeChallengeMethod: string | null;
   nonce: string | null;
+  /** Epoch seconds of the sign-in the code was issued from (`NULL`: unknown). */
+  authTime: number | null;
+  /** The authorize request carried `max_age`: the ID token carries `auth_time`. */
+  authTimeClaim: boolean;
+  /** `idp` claim value when the code was issued after a federated sign-in. */
+  idp: string | null;
+  /** Space-separated `amr` values recorded at sign-in (for example `pwd mfa`), else `null`. */
+  amr: string | null;
   expiresAt: number;
   consumed: boolean;
   createdAt: number;
@@ -272,6 +331,10 @@ export interface NewAuthCode {
   codeChallenge?: string | null;
   codeChallengeMethod?: string | null;
   nonce?: string | null;
+  authTime?: number | null;
+  authTimeClaim?: boolean;
+  idp?: string | null;
+  amr?: string | null;
   expiresAt: number;
 }
 
@@ -282,6 +345,8 @@ export interface RefreshToken {
   userId: string;
   scopes: string;
   resource: string | null;
+  /** `idp` claim value of the federated sign-in this token descends from. */
+  idp: string | null;
   expiresAt: number;
   rotatedFrom: string | null;
   revoked: boolean;
@@ -295,6 +360,7 @@ export interface NewRefreshToken {
   userId: string;
   scopes: string;
   resource?: string | null;
+  idp?: string | null;
   expiresAt: number;
   /** Prior token hash in a rotation chain. */
   rotatedFrom?: string | null;
@@ -305,12 +371,15 @@ export interface Session {
   userId: string;
   createdAt: number;
   expiresAt: number;
+  /** `amr` values of the sign-in that established the session; empty when unknown or none. */
+  amr: string[];
 }
 
 export interface NewSession {
   id?: string;
   userId: string;
   expiresAt: number;
+  amr?: readonly string[];
 }
 
 /** Device-code lifecycle status (`device_codes.status`). */

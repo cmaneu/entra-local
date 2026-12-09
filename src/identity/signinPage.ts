@@ -27,6 +27,30 @@ export const SIGNIN_FIELDS = {
   password: '__el_password',
 } as const;
 
+/**
+ * Hidden/visible form field names for the self-service flows (sign-up): every step POSTs back
+ * to `/authorize` carrying the original signed `__el_state` plus the flow marker.
+ */
+export const SS_FIELDS = {
+  /** Flow marker (a self-service flow name); its presence routes the POST to the state machine. */
+  flow: '__el_flow',
+  /** Second signed state: flow, e-mail, expiry, code hash (not secret) and the step marker. */
+  ss: '__el_ss',
+  /** Which self-service step is being submitted (e.g. `email`, `code`, `resend`, `signin`). */
+  step: '__el_ss_step',
+  /** E-mail address typed on the first step (also the prefill hint carried by the entry links). */
+  email: '__el_ss_email',
+  /** The 6-digit verification code. */
+  code: '__el_code',
+  given: '__el_given',
+  surname: '__el_surname',
+  displayName: '__el_displayname',
+  password: '__el_newpassword',
+  confirm: '__el_confirm',
+  /** Prefix of the form field of a user-flow custom attribute (`__el_attr_<Name>`). */
+  attrPrefix: '__el_attr_',
+} as const;
+
 /** Above this many enabled users, the picker collapses to recently-used accounts + an email box. */
 export const MANY_USERS_THRESHOLD = 3;
 
@@ -155,7 +179,7 @@ const SHARED_STYLE = `
  * Persistent security callout shown above every "Sign in" heading: tells end users this is a test
  * authentication system and that they must never enter a real password or secret.
  */
-function securityCallout(): string {
+export function securityCallout(): string {
   return `<div class="callout" role="note">
     <span class="ico" aria-hidden="true">⚠️</span>
     <p><strong>This is a test authentication system.</strong> Accounts here are fake and traffic is
@@ -164,11 +188,12 @@ function securityCallout(): string {
 }
 
 /** Common page shell (doctype, head, badge header). */
-function page(
+export function page(
   title: string,
   appName: string,
   body: string,
   ariaLabel = 'Sign in to Entra Local',
+  extraStyle = '',
 ): string {
   return `<!doctype html>
 <html lang="en">
@@ -176,7 +201,7 @@ function page(
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>${escapeHtml(title)} — Entra Local</title>
-<style>${SHARED_STYLE}</style>
+<style>${SHARED_STYLE}${extraStyle}</style>
 </head>
 <body>
 <main class="card" role="dialog" aria-label="${escapeHtml(ariaLabel)}">
@@ -194,7 +219,7 @@ function page(
 }
 
 /** Standard footer disclaimer shared by every sign-in variant. */
-function footer(tenantId: string, issuer: string): string {
+export function footer(tenantId: string, issuer: string): string {
   return `<div class="foot">
     <p><span class="warn">Not for production use.</span>
        Entra Local is a local emulator of Microsoft Entra ID for development and testing.
@@ -216,6 +241,12 @@ export interface SignInPageOptions {
   issuer: string;
   /** Extra escaped hidden inputs to inject into the form (e.g. the device flow's `__el_step`). */
   extraHiddenFields?: Record<string, string>;
+  /** Show "No account? Create one" (self-service sign-up enabled). Off by default: HTML unchanged. */
+  selfServiceSignUp?: boolean;
+  /** Show "Forgot password?" on the password form (needs `REQUIRE_PASSWORD` + `PASSWORD_RESET`). */
+  passwordReset?: boolean;
+  /** Pre-rendered "Continue with <provider>" block (federation); empty/omitted: HTML unchanged. */
+  federationHtml?: string;
 }
 
 /** Render a record of extra hidden inputs as escaped `<input type="hidden">`s. */
@@ -291,10 +322,16 @@ export function renderAccountPicker(options: AccountPickerOptions): string {
     <input type="hidden" name="${SIGNIN_FIELDS.state}" value="${escapeHtml(options.signedState)}" />
     ${renderHiddenFields(options.extraHiddenFields)}
     ${inner}
-  </form>
+  </form>${options.federationHtml ?? ''}${signUpLink(options, options.loginHint ?? '')}
   ${footer(options.tenantId, options.issuer)}`;
 
-  return page('Sign in', options.appName, body);
+  return page(
+    'Sign in',
+    options.appName,
+    body,
+    undefined,
+    options.selfServiceSignUp ? SS_STYLE : '',
+  );
 }
 
 export interface PasswordFormOptions extends SignInPageOptions {
@@ -319,11 +356,288 @@ export function renderPasswordForm(options: PasswordFormOptions): string {
     <label for="el-password">Password</label>
     <input id="el-password" type="password" name="${SIGNIN_FIELDS.password}"
            autocomplete="current-password" />
-    <button class="primary" type="submit">Sign in</button>
-  </form>
+    <button class="primary" type="submit">Sign in</button>${forgotPasswordLink(options)}
+  </form>${options.federationHtml ?? ''}${signUpLink(options, options.username ?? '')}
   ${footer(options.tenantId, options.issuer)}`;
 
-  return page('Sign in', options.appName, body);
+  return page(
+    'Sign in',
+    options.appName,
+    body,
+    undefined,
+    options.selfServiceSignUp || options.passwordReset ? SS_STYLE : '',
+  );
+}
+
+/** Extra styles for the self-service links and pages; only emitted when the feature is on. */
+export const SS_STYLE = `
+  .linkbtn{background:none;border:none;padding:0;margin:0;font:inherit;font-size:14px;
+        color:var(--primary-50);cursor:pointer;text-decoration:underline;}
+  .linkbtn:hover{color:var(--primary-40);}
+  .linkbtn:focus-visible{outline:2px solid var(--primary-60);outline-offset:2px;}
+  .altform{margin:16px 0 0;font-size:14px;color:var(--neutral-40);}
+  .altform p{margin:0;}
+  button.secondary{height:32px;padding:0 20px;border:1px solid var(--neutral-80);
+        border-radius:var(--r-md);background:var(--surface);color:var(--neutral-20);font-size:14px;
+        font-weight:600;font-family:inherit;cursor:pointer;margin-left:8px;}
+  button.secondary:hover{background:var(--neutral-95);}
+  .simmail{border:1px dashed var(--caution-50);background:var(--caution-90);
+        border-radius:var(--r-md);padding:12px 14px;margin:0 0 16px;}
+  .simmail .label{margin:0 0 6px;font-size:11px;font-weight:600;letter-spacing:.04em;
+        text-transform:uppercase;color:var(--caution-80);}
+  .simmail .code{font-family:var(--font-mono);font-size:24px;font-weight:700;letter-spacing:.2em;
+        color:var(--neutral-10);}
+  .simmail .note{margin:6px 0 0;font-size:12px;color:var(--caution-80);}
+  .readonly{font-size:14px;margin:0 0 16px;color:var(--neutral-20);}
+  input[type=number]{width:100%;height:36px;padding:0 10px;font-size:14px;font-family:inherit;
+        border:1px solid var(--neutral-60);border-radius:var(--r-md);background:var(--surface);
+        margin-bottom:16px;}
+  .checkrow{display:flex;align-items:flex-start;gap:8px;margin:0 0 16px;}
+  .checkrow input{margin:3px 0 0;flex:none;}
+  .checkrow label{margin:0;font-weight:400;}
+  .req{color:var(--error-80);}
+`;
+
+/**
+ * "Forgot password?": a second submit button inside the password form, so the typed username comes
+ * along as the reset flow's e-mail hint.
+ */
+function forgotPasswordLink(options: SignInPageOptions): string {
+  if (!options.passwordReset) return '';
+  return `
+    <p class="altform"><button class="linkbtn" type="submit" name="${SS_FIELDS.flow}" value="reset"
+       formnovalidate data-testid="el-forgot-password">Forgot password?</button></p>`;
+}
+
+/** "No account? Create one": a small POST form resuming the same signed authorize state. */
+function signUpLink(
+  options: Pick<SignInPageOptions, 'selfServiceSignUp' | 'actionPath' | 'signedState'>,
+  emailHint: string,
+): string {
+  if (!options.selfServiceSignUp) return '';
+  return `
+  <form class="altform" method="post" action="${escapeHtml(options.actionPath)}">
+    <input type="hidden" name="${SIGNIN_FIELDS.state}" value="${escapeHtml(options.signedState)}" />
+    <input type="hidden" name="${SS_FIELDS.flow}" value="signup" />
+    <input type="hidden" name="${SS_FIELDS.email}" value="${escapeHtml(emailHint)}" />
+    <p>No account? <button class="linkbtn" type="submit" data-testid="el-create-account">Create one</button></p>
+  </form>`;
+}
+
+export interface SelfServicePageOptions {
+  /** The form POST target (`/{tenant}/oauth2/v2.0/authorize`). */
+  actionPath: string;
+  /** Signed original authorize snapshot (`__el_state`). */
+  signedState: string;
+  /** Second signed state (`__el_ss`) once the flow has one. */
+  ss?: string | undefined;
+  appName: string;
+  continueTo: string;
+  tenantId: string;
+  issuer: string;
+  /** Optional error banner. */
+  error?: string | null;
+  /** Which self-service flow the page belongs to. */
+  flow: 'signup' | 'reset' | 'otp';
+  /** Pre-rendered federation buttons, shown on the email-OTP entry page only. */
+  federationHtml?: string;
+  /** Offer "No account? Create one" on the email-OTP entry page. */
+  selfServiceSignUp?: boolean | undefined;
+}
+
+/** Opening `<form>` + the hidden fields every self-service step carries. */
+function ssFormOpen(o: SelfServicePageOptions, step?: string): string {
+  return `<form method="post" action="${escapeHtml(o.actionPath)}">
+    <input type="hidden" name="${SIGNIN_FIELDS.state}" value="${escapeHtml(o.signedState)}" />
+    <input type="hidden" name="${SS_FIELDS.flow}" value="${o.flow}" />
+    ${o.ss ? `<input type="hidden" name="${SS_FIELDS.ss}" value="${escapeHtml(o.ss)}" />` : ''}
+    ${step ? `<input type="hidden" name="${SS_FIELDS.step}" value="${escapeHtml(step)}" />` : ''}`;
+}
+
+function ssError(o: SelfServicePageOptions): string {
+  return o.error ? `<div class="err" role="alert">${escapeHtml(o.error)}</div>` : '';
+}
+
+function ssSub(o: SelfServicePageOptions): string {
+  return `<p class="sub">to continue to <span class="mono" style="font-size:13px">${escapeHtml(o.continueTo)}</span></p>`;
+}
+
+function ssPage(o: SelfServicePageOptions, heading: string, inner: string): string {
+  const body = `${securityCallout()}
+  <h1>${escapeHtml(heading)}</h1>
+  ${inner}
+  ${footer(o.tenantId, o.issuer)}`;
+  return page(heading, o.appName, body, `${heading} — Entra Local`, SS_STYLE);
+}
+
+/** Step 1 (both flows): ask for the e-mail address (prefilled from login_hint / typed username). */
+export function renderSelfServiceEmail(o: SelfServicePageOptions & { email: string }): string {
+  const reset = o.flow === 'reset';
+  const otp = o.flow === 'otp';
+  return ssPage(
+    o,
+    reset ? 'Reset password' : otp ? 'Sign in' : 'Create account',
+    `${ssSub(o)}
+  ${ssError(o)}
+  ${ssFormOpen(o, 'email')}
+    <label for="el-ss-email">Email</label>
+    <input id="el-ss-email" type="email" name="${SS_FIELDS.email}" autocomplete="username"
+           inputmode="email" autofocus placeholder="user@entralocal.dev"
+           value="${escapeHtml(o.email)}" />
+    <button class="primary" type="submit">Next</button>
+  </form>
+  ${
+    otp
+      ? `${o.federationHtml ?? ''}${signUpLink({ ...o, selfServiceSignUp: o.selfServiceSignUp === true }, o.email)}`
+      : `${ssFormOpen(o, 'signin')}
+    <input type="hidden" name="${SS_FIELDS.email}" value="${escapeHtml(o.email)}" />
+    <p class="altform">${reset ? 'Remembered it?' : 'Already have an account?'}
+       <button class="linkbtn" type="submit">Sign in</button></p>
+  </form>`
+  }`,
+  );
+}
+
+export interface NewPasswordOptions extends SelfServicePageOptions {
+  email: string;
+}
+
+/** Password-reset final step: choose a new password (+ confirmation) for the verified account. */
+export function renderNewPassword(o: NewPasswordOptions): string {
+  return ssPage(
+    o,
+    'Reset password',
+    `${ssSub(o)}
+  ${ssError(o)}
+  <p class="readonly">Email verified: <span class="mono">${escapeHtml(o.email)}</span></p>
+  ${ssFormOpen(o, 'password')}
+    <label for="el-newpassword">New password</label>
+    <input id="el-newpassword" type="password" name="${SS_FIELDS.password}" autocomplete="new-password" autofocus />
+    <label for="el-confirm">Confirm new password</label>
+    <input id="el-confirm" type="password" name="${SS_FIELDS.confirm}" autocomplete="new-password" />
+    <button class="primary" type="submit">Reset password</button>
+  </form>`,
+  );
+}
+
+/** Duplicate e-mail: explain and offer to go back to sign-in with the e-mail as the hint. */
+export function renderSignUpExists(o: SelfServicePageOptions & { email: string }): string {
+  return ssPage(
+    o,
+    'Create account',
+    `${ssSub(o)}
+  <div class="err" role="alert">An account with this email address already exists.</div>
+  <p class="readonly mono">${escapeHtml(o.email)}</p>
+  ${ssFormOpen(o, 'signin')}
+    <input type="hidden" name="${SS_FIELDS.email}" value="${escapeHtml(o.email)}" />
+    <button class="primary" type="submit" data-testid="el-sign-in-instead">Sign in instead</button>
+  </form>`,
+  );
+}
+
+/**
+ * Verification-code page. `code` is shown in a clearly labelled "Simulated e-mail" panel (the
+ * emulator never sends e-mail); it is omitted when re-rendering after a wrong code, because the
+ * signed state only carries the code's hash.
+ */
+export function renderVerifyCode(
+  o: SelfServicePageOptions & { email: string; code?: string | null },
+): string {
+  const panel = o.code
+    ? `<div class="simmail" role="note">
+    <p class="label">Simulated e-mail — Entra Local does not send e-mail</p>
+    <div>Your verification code is <span class="code" data-testid="el-simulated-code">${escapeHtml(o.code)}</span></div>
+    <p class="note">Sent to ${escapeHtml(o.email)}. It expires in 10 minutes.</p>
+  </div>`
+    : '';
+  return ssPage(
+    o,
+    'Verify your email',
+    `<p class="sub">Enter the 6-digit code for <span class="mono" style="font-size:13px">${escapeHtml(o.email)}</span>.</p>
+  ${ssError(o)}
+  ${panel}
+  ${ssFormOpen(o)}
+    <label for="el-code">Verification code</label>
+    <input id="el-code" type="text" name="${SS_FIELDS.code}" autocomplete="one-time-code"
+           inputmode="numeric" maxlength="6" autofocus class="mono" />
+    <button class="primary" type="submit" name="${SS_FIELDS.step}" value="code">Verify</button>
+    <button class="secondary" type="submit" name="${SS_FIELDS.step}" value="resend" formnovalidate
+            data-testid="el-resend-code">Resend code</button>
+  </form>`,
+  );
+}
+
+/** One input of the sign-up profile step (a built-in attribute or a user-flow attribute). */
+export interface ProfileField {
+  /** Form field name. */
+  inputName: string;
+  label: string;
+  /** `text` for strings, `checkbox` for booleans, `number` for `int64`. */
+  kind: 'text' | 'checkbox' | 'number';
+  required: boolean;
+  /** Echoed value of a `text` / `number` input. */
+  value: string;
+  /** Checked state of a `checkbox`. */
+  checked?: boolean;
+  autocomplete?: string;
+  placeholder?: string;
+  /** Error shown under the input (an OnAttributeCollectionSubmit validation error). */
+  error?: string;
+}
+
+export interface SignUpProfileOptions extends SelfServicePageOptions {
+  email: string;
+  /** The profile inputs, in display order. */
+  fields: ProfileField[];
+  /** Collect a password + confirmation (`REQUIRE_PASSWORD=true`). */
+  askPassword: boolean;
+}
+
+function renderProfileField(f: ProfileField, index: number): string {
+  const id = `el-f-${index}`;
+  const star = f.required ? ' <span class="req" aria-hidden="true">*</span>' : '';
+  const req = f.required ? ' required' : '';
+  const fieldError = f.error
+    ? `<div class="err" role="alert" data-testid="el-field-error" data-field="${escapeHtml(f.inputName)}">${escapeHtml(f.error)}</div>`
+    : '';
+  if (f.kind === 'checkbox') {
+    return `<div class="checkrow">
+    <input id="${id}" type="checkbox" name="${escapeHtml(f.inputName)}" value="true"${f.checked ? ' checked' : ''}${req} />
+    <label for="${id}">${escapeHtml(f.label)}${star}</label>
+    </div>${fieldError}`;
+  }
+  const attrs = [
+    f.kind === 'number' ? 'type="number" step="1"' : 'type="text"',
+    `name="${escapeHtml(f.inputName)}"`,
+    f.autocomplete ? `autocomplete="${escapeHtml(f.autocomplete)}"` : '',
+    f.placeholder ? `placeholder="${escapeHtml(f.placeholder)}"` : '',
+    index === 0 ? 'autofocus' : '',
+    req.trim(),
+  ].filter(Boolean);
+  return `<label for="${id}">${escapeHtml(f.label)}${star}</label>
+    <input id="${id}" ${attrs.join(' ')} value="${escapeHtml(f.value)}" />${fieldError}`;
+}
+
+/** Sign-up final step: profile (and password in password mode) for the verified e-mail. */
+export function renderSignUpProfile(o: SignUpProfileOptions): string {
+  const pw = o.askPassword
+    ? `<label for="el-newpassword">Password</label>
+    <input id="el-newpassword" type="password" name="${SS_FIELDS.password}" autocomplete="new-password" />
+    <label for="el-confirm">Confirm password</label>
+    <input id="el-confirm" type="password" name="${SS_FIELDS.confirm}" autocomplete="new-password" />`
+    : '';
+  return ssPage(
+    o,
+    'Create account',
+    `${ssSub(o)}
+  ${ssError(o)}
+  <p class="readonly">Email verified: <span class="mono">${escapeHtml(o.email)}</span></p>
+  ${ssFormOpen(o, 'profile')}
+    ${o.fields.map(renderProfileField).join('')}
+    ${pw}
+    <button class="primary" type="submit">Create account</button>
+  </form>`,
+  );
 }
 
 export interface ErrorPageOptions {

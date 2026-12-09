@@ -58,6 +58,17 @@ Claim value sources:
 
 Claims are only emitted when a value is available (no empty claims).
 
+**Extension (custom) attributes.** When the directory file declares `extensionAppId` and `customAttributes`
+(see [directory-file.md](directory-file.md#external-id-directory-model)), the claim
+`extension_<extensionAppIdWithoutDashes>_<AttributeName>` is supported in both the ID and the access token
+collection. List it in the app's `optionalClaims` as in Entra (for example
+`{ "name": "extension_dddddddd111100000000000000000001_Company" }`); the value comes from the user's
+`customAttributes` with its declared JSON type (`string`, `boolean` or an integer), and the claim is omitted when
+the user has no value. The attribute name matches case-insensitively and the claim is emitted under the declared
+spelling. A name for an undeclared attribute, or one with another app id, stays unsupported (preserved, not
+emitted). `GET /admin/api/token-configuration/supported-claims` appends the declared extension claim names, so the
+portal does not mark them `unsupported`.
+
 ---
 
 ## Group claims
@@ -190,6 +201,23 @@ Note the access token's claims (`email`, `upn`, groups) come from **`local-api`*
 
 ---
 
+## Access-token version and `aud`
+
+Each app registration has `requestedAccessTokenVersion` (`1`, `2` or `null`, like the Entra manifest's
+`api.requestedAccessTokenVersion`). It decides the `aud` of **client-credentials** access tokens issued for the app
+as the resource:
+
+| Version | `scope=api://<appId>/.default` gives |
+|---|---|
+| `2` | `aud` = the app's appId GUID (what Entra v2.0 tokens carry; Microsoft.Identity.Web expects it) |
+| `1` | `aud` = the requested identifier, `api://<appId>` |
+| unset (`null`) | the requested identifier (the default), **except** in an External ID directory, where it is `2` |
+
+An External ID directory is one whose `ISSUER` host ends in `.ciamlogin.com`, or whose directory file declares
+`userFlows`. A GUID scope (`<appId>/.default`) and Graph are unaffected. Delegated (user) access tokens always carry
+the appId GUID and ignore this setting. Set it in the directory file (`apps[].requestedAccessTokenVersion`) or with
+`PATCH /admin/api/apps/{id}`.
+
 ## Configuring from the portal
 
 1. Open the **Entra Local portal**.
@@ -210,6 +238,6 @@ Note the access token's claims (`email`, `upn`, groups) come from **`local-api`*
 The same configuration is available over the Admin REST API (`/admin/api`):
 
 - `GET  /admin/api/token-configuration/supported-claims` — supported claims + group modes + default overage limit.
-- `PATCH /admin/api/apps/{id}` — set `optionalClaims`, `groupMembershipClaims`, `groupOverageLimit`.
+- `PATCH /admin/api/apps/{id}` — set `optionalClaims`, `groupMembershipClaims`, `groupOverageLimit`, `requestedAccessTokenVersion` (`1`, `2` or `null`).
 - `POST /admin/api/apps/{id}/token-preview` — body `{ "userId": "...", "tokenType": "idToken" | "accessToken" }`.
 - `POST /admin/api/apps/{id}/token-generate` — body `{ "userId": "...", "tokenType": "idToken" | "accessToken", "tokenVariant": "valid" | "expired" | "invalidSignature" }`; returns the local-development token and its decoded claims. `tokenVariant` defaults to `valid`.

@@ -11,6 +11,23 @@
     "certDir": "./data/tls"
   },
   "requirePassword": false,
+  "selfServiceSignUp": false,
+  "passwordReset": false,
+  "logoutRedirect": false,
+  "nativeAuth": false,
+  "graphWrites": false,
+  "otpSendCallout": {
+    "timeoutMs": 2000,
+    "maxRetries": 1
+  },
+  "tokenIssuanceCallout": {
+    "timeoutMs": 2000,
+    "maxRetries": 1
+  },
+  "attributeCollectionCallout": {
+    "timeoutMs": 2000,
+    "maxRetries": 1
+  },
   "tokenLifetimes": {
     "authCode": 300,
     "idToken": 3600,

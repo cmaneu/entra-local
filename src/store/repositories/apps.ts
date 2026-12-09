@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from '../db.js';
 import { hashSecret, verifySecret } from '../hashing.js';
 import type {
+  AccessTokenVersion,
   AppRegistration,
   AppRole,
   AppScope,
@@ -58,6 +59,10 @@ function normalizeGroupClaims(raw: string | null): GroupMembershipClaims {
     : 'None';
 }
 
+function normalizeAccessTokenVersion(raw: number | null): AccessTokenVersion | null {
+  return raw === 1 || raw === 2 ? raw : null;
+}
+
 function mapApp(row: Row): AppRegistration {
   return {
     appId: reqStr(row, 'app_id'),
@@ -68,6 +73,7 @@ function mapApp(row: Row): AppRegistration {
     optionalClaims: parseOptionalClaims(optStr(row, 'optional_claims')),
     groupMembershipClaims: normalizeGroupClaims(optStr(row, 'group_membership_claims')),
     groupOverageLimit: optNum(row, 'group_overage_limit'),
+    requestedAccessTokenVersion: normalizeAccessTokenVersion(optNum(row, 'access_token_version')),
     createdAt: reqNum(row, 'created_at'),
   };
 }
@@ -130,6 +136,8 @@ export interface AppsRepository {
 
   addRedirectUri(appId: string, uri: string, type?: string): RedirectUri;
   listRedirectUris(appId: string): RedirectUri[];
+  /** True when `uri` exactly matches a registered redirect URI of ANY app (tenant-wide lookup). */
+  findRedirectUriAnyApp(uri: string): RedirectUri | undefined;
   removeRedirectUri(appId: string, uri: string): boolean;
   removeRedirectUriById(appId: string, id: number): boolean;
 
@@ -159,8 +167,8 @@ export function createAppsRepository(db: Database, clock: Clock): AppsRepository
   const insertApp = db.prepare(
     `INSERT INTO app_registrations
        (app_id, tenant_id, display_name, is_confidential, app_id_uri,
-        optional_claims, group_membership_claims, group_overage_limit, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        optional_claims, group_membership_claims, group_overage_limit, access_token_version, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const deleteApp = db.prepare('DELETE FROM app_registrations WHERE app_id = ?');
 
@@ -169,6 +177,9 @@ export function createAppsRepository(db: Database, clock: Clock): AppsRepository
   );
   const selectRedirectByAppUri = db.prepare(
     'SELECT * FROM app_redirect_uris WHERE app_id = ? AND uri = ?',
+  );
+  const findRedirectAnyApp = db.prepare(
+    'SELECT * FROM app_redirect_uris WHERE uri = ? ORDER BY id LIMIT 1',
   );
   const listRedirects = db.prepare('SELECT * FROM app_redirect_uris WHERE app_id = ? ORDER BY id');
   const deleteRedirect = db.prepare('DELETE FROM app_redirect_uris WHERE app_id = ? AND uri = ?');
@@ -254,6 +265,7 @@ export function createAppsRepository(db: Database, clock: Clock): AppsRepository
         serializeOptionalClaims(input.optionalClaims),
         input.groupMembershipClaims ?? 'None',
         input.groupOverageLimit ?? null,
+        input.requestedAccessTokenVersion ?? null,
         clock(),
       );
       return repo.getByAppId(appId) as AppRegistration;
@@ -287,6 +299,10 @@ export function createAppsRepository(db: Database, clock: Clock): AppsRepository
         sets.push('group_overage_limit = ?');
         values.push(patch.groupOverageLimit);
       }
+      if (patch.requestedAccessTokenVersion !== undefined) {
+        sets.push('access_token_version = ?');
+        values.push(patch.requestedAccessTokenVersion);
+      }
       if (sets.length > 0) {
         db.prepare(`UPDATE app_registrations SET ${sets.join(', ')} WHERE app_id = ?`).run(
           ...values,
@@ -305,6 +321,10 @@ export function createAppsRepository(db: Database, clock: Clock): AppsRepository
     },
     listRedirectUris(appId) {
       return (listRedirects.all(appId) as Row[]).map(mapRedirectUri);
+    },
+    findRedirectUriAnyApp(uri) {
+      const row = findRedirectAnyApp.get(uri) as Row | undefined;
+      return row ? mapRedirectUri(row) : undefined;
     },
     removeRedirectUri(appId, uri) {
       return Number(deleteRedirect.run(appId, uri).changes) > 0;

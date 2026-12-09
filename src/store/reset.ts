@@ -22,6 +22,8 @@ const DATA_TABLES_IN_ORDER = [
   'authorization_codes',
   'refresh_tokens',
   'device_codes',
+  'deleted_items',
+  'user_identities',
   'app_redirect_uris',
   'app_secrets',
   'app_scopes',

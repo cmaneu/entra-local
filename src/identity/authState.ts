@@ -1,4 +1,10 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHmac,
+  randomBytes,
+  timingSafeEqual,
+} from 'node:crypto';
 
 /**
  * Signed transient state used to carry the original authorize request across the interactive
@@ -21,6 +27,8 @@ export interface AuthorizeState {
   nonce?: string;
   codeChallenge?: string;
   codeChallengeMethod?: string;
+  /** `max_age` of the request (seconds): the ID token then carries `auth_time`. */
+  maxAge?: number;
   resource: string | null;
   scopes: string[];
 }
@@ -79,4 +87,60 @@ export function createSignedStateSigner<T>(key: Buffer = randomBytes(32)): Signe
 /** Create a state signer for the `/authorize` flow (`T = AuthorizeState`). */
 export function createAuthStateSigner(key: Buffer = randomBytes(32)): AuthStateSigner {
   return createSignedStateSigner<AuthorizeState>(key);
+}
+
+/** An opaque, encrypted-and-authenticated state codec over a JSON object snapshot `T`. */
+export interface SealedStateCodec<T> {
+  seal(state: T): string;
+  /** `undefined` for anything that is not a token this codec sealed (tampered, truncated, other key). */
+  open(token: string): T | undefined;
+}
+
+const SEAL_IV_BYTES = 12;
+const SEAL_TAG_BYTES = 16;
+const SEAL_HEADER_BYTES = SEAL_IV_BYTES + SEAL_TAG_BYTES;
+
+/**
+ * Create a sealed-state codec: AES-256-GCM with a random 12-byte IV and `aad` as additional
+ * authenticated data; the token is `base64url(iv ‖ tag ‖ ciphertext)`. Unlike
+ * {@link createSignedStateSigner} the payload is not readable by the holder of the token. Used by
+ * the native-authentication continuation tokens.
+ */
+export function createSealedStateCodec<T>(
+  key: Buffer = randomBytes(32),
+  aad = 'entra-local/sealed-state/v1',
+): SealedStateCodec<T> {
+  const aadBuf = Buffer.from(aad, 'utf8');
+  return {
+    seal(state: T): string {
+      const iv = randomBytes(SEAL_IV_BYTES);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      cipher.setAAD(aadBuf);
+      const ciphertext = Buffer.concat([
+        cipher.update(JSON.stringify(state), 'utf8'),
+        cipher.final(),
+      ]);
+      return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64url');
+    },
+    open(token: string): T | undefined {
+      const raw = Buffer.from(token, 'base64url');
+      if (raw.length < SEAL_HEADER_BYTES + 1) return undefined;
+      try {
+        const decipher = createDecipheriv('aes-256-gcm', key, raw.subarray(0, SEAL_IV_BYTES));
+        decipher.setAAD(aadBuf);
+        decipher.setAuthTag(raw.subarray(SEAL_IV_BYTES, SEAL_HEADER_BYTES));
+        const plain = Buffer.concat([
+          decipher.update(raw.subarray(SEAL_HEADER_BYTES)),
+          decipher.final(),
+        ]).toString('utf8');
+        const parsed: unknown = JSON.parse(plain);
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          return undefined;
+        }
+        return parsed as T;
+      } catch {
+        return undefined;
+      }
+    },
+  };
 }

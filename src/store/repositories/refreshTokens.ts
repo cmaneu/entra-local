@@ -12,6 +12,7 @@ function mapRefreshToken(row: Row): RefreshToken {
     userId: reqStr(row, 'user_id'),
     scopes: reqStr(row, 'scopes'),
     resource: optStr(row, 'resource'),
+    idp: optStr(row, 'idp'),
     expiresAt: reqNum(row, 'expires_at'),
     rotatedFrom: optStr(row, 'rotated_from'),
     revoked: asBool(row, 'revoked'),
@@ -41,6 +42,8 @@ export interface RefreshTokensRepository {
    * transaction. Returns the number of rows that transitioned to revoked.
    */
   revokeFamily(tokenHash: string): number;
+  /** Revoke every live refresh token of a user (all apps, all chains). Returns the rows revoked. */
+  revokeAllForUser(userId: string): number;
   deleteExpired(now: number): number;
 }
 
@@ -50,13 +53,16 @@ export function createRefreshTokensRepository(
 ): RefreshTokensRepository {
   const insertStmt = db.prepare(
     `INSERT INTO refresh_tokens
-       (token, app_id, user_id, scopes, resource, expires_at, rotated_from, revoked, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+       (token, app_id, user_id, scopes, resource, expires_at, rotated_from, revoked, created_at, idp)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
   );
   const selectByHash = db.prepare('SELECT * FROM refresh_tokens WHERE token = ?');
   const selectChildren = db.prepare('SELECT token FROM refresh_tokens WHERE rotated_from = ?');
   const revokeStmt = db.prepare(
     'UPDATE refresh_tokens SET revoked = 1 WHERE token = ? AND revoked = 0',
+  );
+  const revokeAllForUserStmt = db.prepare(
+    'UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked = 0',
   );
   const deleteExpiredStmt = db.prepare('DELETE FROM refresh_tokens WHERE expires_at <= ?');
 
@@ -71,6 +77,7 @@ export function createRefreshTokensRepository(
       input.expiresAt,
       input.rotatedFrom ?? null,
       clock(),
+      input.idp ?? null,
     );
     return mapRefreshToken(selectByHash.get(tokenHash) as Row);
   }
@@ -121,6 +128,9 @@ export function createRefreshTokensRepository(
         }
         return revoked;
       });
+    },
+    revokeAllForUser(userId) {
+      return Number(revokeAllForUserStmt.run(userId).changes);
     },
     deleteExpired(now) {
       return Number(deleteExpiredStmt.run(now).changes);

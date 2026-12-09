@@ -185,7 +185,7 @@ describe('real-MSAL client-credentials e2e (criterion 8)', () => {
 
     const jwks = await liveJwks();
     const { payload } = await jwtVerify(result!.accessToken, jwks);
-    expect(payload.aud).toBe(DAEMON_URI);
+    expect(payload.aud).toBe(DAEMON_URI); // default: the requested resource identifier
     expect(payload.sub).toBe(DAEMON);
     expect(payload.appid).toBe(DAEMON);
     expect(payload.azp).toBe(DAEMON);
@@ -193,6 +193,20 @@ describe('real-MSAL client-credentials e2e (criterion 8)', () => {
     expect(payload.ver).toBe('2.0');
     expect(payload.oid).toBeUndefined();
     expect(payload.scp).toBeUndefined();
+  }, 60_000);
+
+  it('an app requesting access-token version 2 gets the appId GUID as aud', async () => {
+    server.app.store.apps.update(DAEMON, { requestedAccessTokenVersion: 2 });
+    try {
+      const result = await daemonClient().acquireTokenByClientCredential({
+        scopes: [`${DAEMON_URI}/.default`],
+        skipCache: true,
+      });
+      const { payload } = await jwtVerify(result!.accessToken, await liveJwks());
+      expect(payload.aud).toBe(DAEMON);
+    } finally {
+      server.app.store.apps.update(DAEMON, { requestedAccessTokenVersion: null });
+    }
   }, 60_000);
 
   it('acquireTokenByClientCredential for Graph .default yields aud=Graph with roles=[]', async () => {

@@ -625,6 +625,66 @@ describe('single-use code (criterion 6)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Disabled / missing user at redemption — same AADSTS codes as the refresh grant
+// ---------------------------------------------------------------------------
+describe('disabled or deleted user at code redemption', () => {
+  async function redeemFor(app: TestApp, verifier: string, code: string) {
+    return app.inject({
+      method: 'POST',
+      url: TOKEN_PATH,
+      headers: FORM_HEADERS,
+      payload: form({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: REDIRECT,
+        client_id: SPA,
+        code_verifier: verifier,
+      }),
+    });
+  }
+
+  it('rejects a user disabled after /authorize with invalid_grant AADSTS50057', async () => {
+    ctx = await buildTestApp();
+    const verifier = randomBytes(32).toString('base64url');
+    const result = await signInAndGetCode(ctx, { codeChallenge: s256(verifier) });
+    ctx.app.store.users.update(SEED.userAliceId, { accountEnabled: false });
+
+    const res = await redeemFor(ctx, verifier, result.code);
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as {
+      error: string;
+      error_description: string;
+      error_codes?: number[];
+      access_token?: string;
+    };
+    expect(body.error).toBe('invalid_grant');
+    expect(body.error_codes).toEqual([50057]);
+    expect(body.error_description).toContain('AADSTS50057');
+    expect(body.error_description).toContain('account is disabled');
+    expect(body.access_token).toBeUndefined();
+  });
+
+  it('rejects a user deleted after /authorize with invalid_grant AADSTS50034', async () => {
+    ctx = await buildTestApp();
+    const verifier = randomBytes(32).toString('base64url');
+    const result = await signInAndGetCode(ctx, { codeChallenge: s256(verifier) });
+    ctx.app.store.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      ctx.app.store.db.prepare('DELETE FROM users WHERE id = ?').run(SEED.userAliceId);
+    } finally {
+      ctx.app.store.db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    const res = await redeemFor(ctx, verifier, result.code);
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as { error: string; error_description: string; error_codes?: number[] };
+    expect(body.error).toBe('invalid_grant');
+    expect(body.error_codes).toEqual([50034]);
+    expect(body.error_description).toContain('AADSTS50034');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Criterion 7 — confidential client auth (post + basic; wrong/missing; public + secret)
 // ---------------------------------------------------------------------------
 describe('client authentication (criterion 7)', () => {
@@ -886,6 +946,25 @@ describe('canonical OAuth error convention (criterion 9)', () => {
     expect(res.statusCode).toBe(400);
     expect((res.json() as { error: string }).error).toBe('unsupported_grant_type');
     assertAadstsShape(res);
+  });
+
+  it('carries the trace suffix and an x-ms-request-id equal to trace_id', async () => {
+    ctx = await buildTestApp();
+    const res = await ctx.inject({
+      method: 'POST',
+      url: TOKEN_PATH,
+      headers: { ...FORM_HEADERS, 'client-request-id': 'corr-42' },
+      payload: form({ grant_type: 'made_up_grant' }),
+    });
+    expect(res.statusCode).toBe(400);
+    const body = res.json() as Record<string, string>;
+    expect(body.correlation_id).toBe('corr-42');
+    expect(body.error_description).toMatch(
+      /\r\nTrace ID: \S+\r\nCorrelation ID: corr-42\r\nTimestamp: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$/,
+    );
+    expect(body.error_description).toContain(`Trace ID: ${body.trace_id}`);
+    expect(res.headers['x-ms-request-id']).toBe(body.trace_id);
+    expect(res.headers['client-request-id']).toBe('corr-42');
   });
 
   it('missing grant_type → invalid_request (400, no-store)', async () => {

@@ -39,6 +39,7 @@ same protocols as Entra ID, so an app written with **MSAL** (any platform) can p
 - Multi-tenant directory features (single tenant in MVP — see §14 Roadmap).
 - Full Microsoft Graph parity (only a minimal read surface — see §6.3).
 - SAML 2.0 / WS-Federation, B2C user flows, Conditional Access, MFA, consent framework.
+  - *Note:* "B2C user flows" means Azure AD B2C (its user flows and custom policies); that stays a non-goal. Entra External ID has its own sign-up and sign-in user flows, linked to apps: the browser flow (the hosted pages) runs them, and the native authentication API follows the same flow's settings. An opt-in subset of External ID user flows, with an e-mail one-time-passcode second factor, is specified in [hosted sign-up through user flows](2026-12-08_40-external-id-hosted-signup-user-flows.md) and [MFA](2026-12-08_40-external-id-mfa-email-otp.md). SAML, WS-Federation, Conditional Access policy objects and the consent framework remain non-goals.
 - Implicit flow and ROPC (explicitly out of scope for MVP).
 
 ---

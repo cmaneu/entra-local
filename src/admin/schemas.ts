@@ -12,6 +12,9 @@ export const listQuerySchema = z.object({
   search: z.string().trim().min(1).optional(),
 });
 
+/** `GET /admin/api/outbox` query: optional recipient filter. */
+export const outboxQuerySchema = z.object({ to: z.string().min(1).optional() });
+
 const redirectUriType = z.enum(['web', 'spa', 'native']);
 
 // --- Users ---------------------------------------------------------------------------------------
@@ -115,6 +118,7 @@ export const appPatchSchema = z
     optionalClaims: optionalClaimsSchema,
     groupMembershipClaims: groupMembershipClaimsSchema,
     groupOverageLimit: z.coerce.number().int().min(1).nullable(),
+    requestedAccessTokenVersion: z.union([z.literal(1), z.literal(2)]).nullable(),
   })
   .partial();
 

@@ -73,3 +73,34 @@ describe('host router rewriteUrl (#26)', () => {
     expect(router.rewriteUrl('/v1.0/me', 'graph.entra.localhost:8443')).toBe('/v1.0/me');
   });
 });
+
+describe('compat /v1.0 alias (GRAPH_WRITES)', () => {
+  const on = (cfg: Config): Config => ({ ...cfg, graphWrites: true }) as Config;
+
+  it('maps /v1.0 and /v1.0/* onto /graph on the compat host only with the flag', () => {
+    for (const cfg of [collapsedConfig(), subdomainConfig()]) {
+      const host = 'localhost:8443';
+      expect(createHostRouter(cfg).rewriteUrl('/v1.0/users', host)).toBe('/v1.0/users');
+      const router = createHostRouter(on(cfg));
+      expect(router.rewriteUrl('/v1.0/users?$top=1', host)).toBe('/graph/v1.0/users?$top=1');
+      expect(router.rewriteUrl('/v1.0', host)).toBe('/graph/v1.0');
+      expect(router.rewriteUrl('/v1.0/$batch', host)).toBe('/graph/v1.0/$batch');
+      // Not Graph: other paths, a look-alike prefix, and /oidc (not aliased on compat).
+      expect(router.rewriteUrl('/v1.01/users', host)).toBe('/v1.01/users');
+      expect(router.rewriteUrl('/oidc/userinfo', host)).toBe('/oidc/userinfo');
+      expect(router.rewriteUrl('/graph/v1.0/users', host)).toBe('/graph/v1.0/users');
+    }
+  });
+
+  it('leaves the graph host mapping unchanged and does not alias the login or portal hosts', () => {
+    const router = createHostRouter(on(subdomainConfig()));
+    expect(router.rewriteUrl('/v1.0/users', 'graph.entra.localhost:8443')).toBe(
+      '/graph/v1.0/users',
+    );
+    expect(router.rewriteUrl('/oidc/userinfo', 'graph.entra.localhost:8443')).toBe(
+      '/graph/oidc/userinfo',
+    );
+    expect(router.rewriteUrl('/v1.0/users', 'login.entra.localhost:8443')).toBe('/v1.0/users');
+    expect(router.rewriteUrl('/v1.0/users', 'portal.entra.localhost:8443')).toBe('/v1.0/users');
+  });
+});

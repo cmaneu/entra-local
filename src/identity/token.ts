@@ -9,6 +9,8 @@ import { authenticateClient, field, type Body } from './clientAuth.js';
 import { autoGrantedRoles, resolveClientCredentialScope } from './clientCredentials.js';
 import { DEVICE_CODE_GRANT, handleDeviceCodeGrant } from './deviceCode.js';
 import { sendOAuthError } from './oauthErrors.js';
+import { TokenIssuanceCalloutError } from './tokenIssuanceCallout.js';
+import { entraTraceHeaders } from './requestTrace.js';
 
 /**
  * `POST /{tenant}/oauth2/v2.0/token`: the token endpoint, multiplexed by `grant_type` via the
@@ -29,7 +31,7 @@ export interface TokenContext {
 }
 
 /** Resolve the request correlation id (echoed into AADSTS-style error bodies). */
-function correlationId(request: FastifyRequest): string {
+export function correlationId(request: FastifyRequest): string {
   const header = request.headers['client-request-id'] ?? request.headers['x-request-id'];
   return typeof header === 'string' ? header : String(request.id);
 }
@@ -86,10 +88,16 @@ async function handleAuthorizationCode(
   }
 
   const user = ctx.store.users.getById(redeem.userId);
-  if (!user) {
+  if (!user || !user.accountEnabled) {
+    // Account problem, not a code problem: Entra AADSTS50057 (disabled) / AADSTS50034 (missing),
+    // same texts as the refresh grant.
+    const missing = !user;
     sendOAuthError(reply, {
       error: 'invalid_grant',
-      description: 'The user associated with this code no longer exists.',
+      description: missing
+        ? 'AADSTS50034: The user account does not exist in this directory.'
+        : 'AADSTS50057: The user account is disabled.',
+      errorCodes: [missing ? 50034 : 50057],
       correlationId: cid,
     });
     return;
@@ -116,8 +124,12 @@ async function handleAuthorizationCode(
     scopes: redeem.scopes,
     resource: redeem.resource,
     nonce: redeem.nonce,
+    idp: redeem.idp,
     grant: 'authorization_code',
     ipAddress: request.ip,
+    ...(redeem.authTime !== null ? { authTime: redeem.authTime } : {}),
+    ...(redeem.authTimeClaim ? { includeAuthTimeClaim: true } : {}),
+    ...(redeem.amr.length > 0 ? { amr: redeem.amr } : {}),
   });
 
   // Entra parity: the token-response `scope` envelope echoes the granted scopes as requested
@@ -186,6 +198,19 @@ async function handleRefreshToken(
     requestedScopes,
   });
   if (!redeem.ok) {
+    if (redeem.reason) {
+      // Account problem, not a token problem: Entra AADSTS50057 (disabled) / AADSTS50034 (missing).
+      const disabled = redeem.reason === 'user_disabled';
+      sendOAuthError(reply, {
+        error: 'invalid_grant',
+        description: disabled
+          ? 'AADSTS50057: The user account is disabled.'
+          : 'AADSTS50034: The user account does not exist in this directory.',
+        errorCodes: [disabled ? 50057 : 50034],
+        correlationId: cid,
+      });
+      return;
+    }
     sendOAuthError(reply, {
       error: redeem.error,
       description:
@@ -217,6 +242,7 @@ async function handleRefreshToken(
     user,
     scopes: redeem.scopes,
     resource: redeem.resource,
+    idp: redeem.idp,
     grant: 'refresh_token',
     refreshToken: includeRefresh ? redeem.newRefreshToken : null,
     ipAddress: request.ip,
@@ -304,7 +330,7 @@ async function handleClientCredentials(
 }
 
 /** Grant-type dispatch table. #7/#8/#15 register additional grants here. */
-type GrantHandler = (
+export type GrantHandler = (
   request: FastifyRequest,
   reply: FastifyReply,
   ctx: TokenContext,
@@ -325,8 +351,24 @@ const GRANT_HANDLERS: Record<string, GrantHandler> = {
 /**
  * Register the real `/token` handler (replacing the reserved `501` stub). Dispatches by
  * `grant_type`; an unknown/missing grant is `unsupported_grant_type` / `invalid_request`.
+ * `extraGrants` adds handlers registered by optional features (native authentication); a key that
+ * would replace a built-in grant aborts startup.
  */
-export function registerTokenRoute(app: FastifyInstance): void {
+export function registerTokenRoute(
+  app: FastifyInstance,
+  extraGrants: Readonly<Record<string, GrantHandler>> = {},
+): void {
+  for (const key of Object.keys(extraGrants)) {
+    if (Object.hasOwn(GRANT_HANDLERS, key)) {
+      throw new Error(`Grant type '${key}' is already registered on the token endpoint.`);
+    }
+  }
+  // Null prototype: a `grant_type` such as `constructor` or `__proto__` must not resolve to a handler.
+  const handlers: Record<string, GrantHandler> = Object.assign(
+    Object.create(null) as Record<string, GrantHandler>,
+    GRANT_HANDLERS,
+    extraGrants,
+  );
   const ctx: TokenContext = {
     store: app.store,
     config: app.config,
@@ -335,7 +377,7 @@ export function registerTokenRoute(app: FastifyInstance): void {
 
   app.post(
     tenantRoute(TENANT_ENDPOINTS.token),
-    { preHandler: tenantGuard('oauth') },
+    { preHandler: tenantGuard('oauth'), onSend: entraTraceHeaders },
     async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       const body = (request.body ?? {}) as Body;
       const grantType = field(body, 'grant_type');
@@ -347,7 +389,7 @@ export function registerTokenRoute(app: FastifyInstance): void {
         });
         return;
       }
-      const handler = GRANT_HANDLERS[grantType];
+      const handler = handlers[grantType];
       if (!handler) {
         sendOAuthError(reply, {
           error: 'unsupported_grant_type',
@@ -356,7 +398,19 @@ export function registerTokenRoute(app: FastifyInstance): void {
         });
         return;
       }
-      await handler(request, reply, ctx, body);
+      try {
+        await handler(request, reply, ctx, body);
+      } catch (err) {
+        if (!(err instanceof TokenIssuanceCalloutError)) throw err;
+        // The OnTokenIssuanceStart callout failed: no token is issued.
+        sendOAuthError(reply, {
+          error: 'server_error',
+          status: 400,
+          errorCodes: [1100001],
+          description: err.description,
+          correlationId: correlationId(request),
+        });
+      }
     },
   );
 }

@@ -234,9 +234,13 @@ export async function handleDeviceCodeGrant(
 
     const user = redeemed.userId ? ctx.store.users.getById(redeemed.userId) : undefined;
     if (!user || !user.accountEnabled) {
+      const missing = !user;
       sendOAuthError(reply, {
         error: 'invalid_grant',
-        description: 'The user who approved this request no longer exists or is disabled.',
+        description: missing
+          ? 'AADSTS50034: The user account does not exist in this directory.'
+          : 'AADSTS50057: The user account is disabled.',
+        errorCodes: [missing ? 50034 : 50057],
         correlationId: cid,
       });
       return;

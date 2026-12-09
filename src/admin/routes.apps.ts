@@ -26,7 +26,11 @@ import {
   tokenPreviewSchema,
 } from './schemas.js';
 import { GROUP_MEMBERSHIP_CLAIMS_VALUES } from '../store/types.js';
-import { SUPPORTED_ACCESS_TOKEN_CLAIMS, SUPPORTED_ID_TOKEN_CLAIMS } from '../tokens/tokenConfig.js';
+import {
+  SUPPORTED_ACCESS_TOKEN_CLAIMS,
+  SUPPORTED_ID_TOKEN_CLAIMS,
+  extensionClaimNames,
+} from '../tokens/tokenConfig.js';
 
 interface IdParams {
   id: string;
@@ -121,7 +125,7 @@ export function registerAppRoutes(app: FastifyInstance): void {
   app.delete(
     '/api/apps/:id',
     (request: FastifyRequest<{ Params: IdParams }>, reply: FastifyReply) => {
-      const removed = store.apps.delete(request.params.id);
+      const removed = store.deleteAppCascade(request.params.id);
       if (!removed) throw notFound(`No app with id '${request.params.id}'.`);
       void reply.code(204);
       return null;
@@ -277,8 +281,8 @@ export function registerAppRoutes(app: FastifyInstance): void {
   // Supported optional claims + group-membership modes (portal distinguishes supported claims and
   // shows the default group overage limit). Static metadata; independent of any specific app.
   app.get('/api/token-configuration/supported-claims', () => ({
-    idToken: [...SUPPORTED_ID_TOKEN_CLAIMS],
-    accessToken: [...SUPPORTED_ACCESS_TOKEN_CLAIMS],
+    idToken: [...SUPPORTED_ID_TOKEN_CLAIMS, ...extensionClaimNames(app.config.directory)],
+    accessToken: [...SUPPORTED_ACCESS_TOKEN_CLAIMS, ...extensionClaimNames(app.config.directory)],
     groupMembershipClaims: [...GROUP_MEMBERSHIP_CLAIMS_VALUES],
     defaultGroupOverageLimit: app.config.groupOverageLimit,
   }));
