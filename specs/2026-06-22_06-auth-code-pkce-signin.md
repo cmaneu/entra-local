@@ -150,7 +150,8 @@ sequenceDiagram
 1. `grant_type=authorization_code`; else `unsupported_grant_type`.
 2. Authenticate the client: confidential → verify `client_secret` (`verifySecret`); public → no secret allowed (sending one → `invalid_client`), rely on PKCE.
 3. `redeemAuthCode` ([#5](2026-06-22_05-token-service.md)) — handles single-use, expiry, redirect/app match, PKCE verify.
-4. Build and return the token response; include `refresh_token` iff `offline_access` was granted.
+4. Re-check the code's user: a missing user is `invalid_grant` with `error_codes [50034]` / `AADSTS50034: The user account does not exist in this directory.`, a disabled user `[50057]` / `AADSTS50057: The user account is disabled.` (the texts of the refresh grant; the code is already consumed, as for any redemption).
+5. Build and return the token response; include `refresh_token` iff `offline_access` was granted.
 
 ### UI note (DESIGN.md undefined)
 The sign-in/account-picker page is the first user-facing UI. `DESIGN.md` is currently `Status: undefined`. **#6 ships a minimal, accessible, unstyled-but-functional server-rendered page**; final visual styling is applied once the designer (Murdock) establishes the visual identity in `DESIGN.md` (a prerequisite shared with #12 the portal). The functional contract (fields, POST targets, error states, redirect behavior) in this spec is independent of styling and is what tests assert. **Recommendation to the orchestrator: invoke the designer to define `DESIGN.md` before/in parallel with #6's implementation** so the sign-in page and portal share one identity.
@@ -182,6 +183,7 @@ The sign-in/account-picker page is the first user-facing UI. `DESIGN.md` is curr
 9. **Error convention (integration):** each row of the error table returns the documented `error` + HTTP status with `Cache-Control: no-store`.
 10. **Real-MSAL e2e (`npm run test:e2e`):** an `@azure/msal-browser` SPA driven headlessly (Playwright) completes Authorization Code + PKCE against the running emulator (authority `<origin>/{tenant}`, `knownAuthorities=[host:port]`), receives JWKS-verifiable ID + access tokens, and `acquireTokenSilent` finds them in cache (relies on `client_info` from [#5](2026-06-22_05-token-service.md)). The e2e driver pins MSAL's protocol mode explicitly — **default AAD `protocolMode` with `knownAuthorities`** (so `client_info`-based account identity is exercised); the alternative OIDC `protocolMode` is validated separately in #13. (This e2e is extended by #7 for refresh and #9 for userinfo/logout.)
 11. **REQUIRE_PASSWORD (integration):** with the toggle on, the picker is replaced by a password form; correct seeded password completes the flow; wrong password re-renders with an error and issues no code.
+12. **Disabled or deleted user at redemption (integration, `test/integration/auth-code.test.ts`):** a user disabled after `/authorize` → `400 invalid_grant`, `error_codes [50057]`, description containing `AADSTS50057`; a user deleted after `/authorize` → `[50034]` / `AADSTS50034`; no tokens in either case.
 
 ---
 

@@ -6,6 +6,8 @@
 
 > **Canonical-reference notice.** This spec owns the **emulator Graph authorization model** (which access tokens Graph accepts) and the **Graph-shaped JSON envelopes**. It REPLACES the `501` stubs for `/graph/v1.0/{me,users,users/{id},groups,groups/{id},groups/{id}/members}`. It proves the mint→consume loop: a token minted by #5/#6/#8 is consumed here.
 
+> **Writes.** User writes and `$batch` (opt-in `GRAPH_WRITES`) are specified in [Graph user writes](2026-12-05_40-external-id-graph-user-writes.md); this spec stays the read surface. Graph error bodies now also carry `innerError` (additive).
+
 ---
 
 ## Goal / outcome

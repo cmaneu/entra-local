@@ -63,9 +63,11 @@ Daemon/service apps obtain **app-only** access tokens (no user) by authenticatin
 ### `.default` resource resolution (owned here)
 The single `scope` is `<resource>/.default`. Strip the `/.default` suffix → `<resource>`. Resolve `<resource>` in order:
 1. **Graph:** `<resource>` equals `GRAPH_RESOURCE_ID` (default `https://graph.microsoft.com`) → `aud` = `GRAPH_RESOURCE_ID`; resource app = (none registered) → `roles` empty.
-2. **Registered app by `app_id_uri`:** `<resource>` equals some app's `app_id_uri` (e.g. `api://<appId>`) → `aud` = that `app_id_uri`; resource app = that app.
-3. **Registered app by GUID `app_id`:** `<resource>` equals an `app_id` GUID → `aud` = that `app_id`; resource app = that app.
+2. **Registered app by `app_id_uri`:** `<resource>` equals some app's `app_id_uri` (e.g. `api://<appId>`) → `aud` per the app's access-token version (below); resource app = that app.
+3. **Registered app by GUID `app_id`:** `<resource>` equals an `app_id` GUID → `aud` = that `app_id` (a GUID is its own identifier, so both versions agree); resource app = that app.
 4. Otherwise → `invalid_scope`.
+
+**Audience and access-token version.** Real Entra puts the resource app's client id GUID in v2 access tokens and the requested resource identifier (the App ID URI) in v1 tokens. The app's `requestedAccessTokenVersion` (1, 2 or unset; directory file, admin `PATCH /admin/api/apps/:id`, column `access_token_version`) therefore picks `aud` for the URI form: **2 → the `app_id` GUID**, **1 or unset → the requested identifier verbatim** (the default). The only exception to "unset" is an External ID directory (issuer host ends in `.ciamlogin.com`, or the directory file declares user flows), where unset means 2. Delegated (user) access tokens are unchanged: they always carry the GUID (`resolveAudience`).
 
 **Uniqueness requirement:** resolution by `app_id_uri` is unambiguous because [#11](2026-06-22_11-admin-rest-api.md) enforces that a non-null `app_id_uri` is unique across app registrations (duplicate create/patch → `409 conflict`). The seed ([#2](2026-06-22_02-sqlite-store-schema-seed.md)) sets distinct URIs. `app_id` GUIDs are PKs (inherently unique).
 
@@ -140,7 +142,7 @@ Reads `app_registrations`, `app_secrets`, `app_roles`. No writes (app-only flow 
 3. **Role auto-grant (integration):** requesting the seeded daemon's own `<app_id_uri>/.default` returns `roles` containing `Tasks.Read.All`; Graph `.default` returns `roles=[]`.
 4. **Client auth (integration):** wrong secret → `invalid_client` (401); a **public** (SPA) app attempting client_credentials → `invalid_client`; both `client_secret_post` and `client_secret_basic` accepted.
 5. **Scope validation (integration):** missing `scope` → `invalid_request`; a non-`.default` scope, an unresolvable resource, or `.default` combined with `openid`/`offline_access` → `invalid_scope`.
-6. **Audience resolution (unit/integration):** `https://graph.microsoft.com/.default` → `aud=GRAPH_RESOURCE_ID`; `api://<appId>/.default` → `aud=api://<appId>`; bare `<appId GUID>/.default` → `aud=<appId>`.
+6. **Audience resolution (unit/integration):** `https://graph.microsoft.com/.default` → `aud=GRAPH_RESOURCE_ID`; `api://<appId>/.default` → `aud=api://<appId>` by default, `aud=<appId>` (GUID) for an app with `requestedAccessTokenVersion: 2` or in an External ID directory; bare `<appId GUID>/.default` → `aud=<appId>`.
 7. **No persistence (integration):** a client_credentials call writes no `refresh_tokens`/`authorization_codes`/`sessions` rows.
 8. **Real-MSAL e2e (`npm run test:e2e`):** an `@azure/msal-node` `ConfidentialClientApplication` (authority `<origin>/{tenant}`, `knownAuthorities`) calls `acquireTokenByClientCredential({ scopes:['<resource>/.default'] })` against the running emulator and receives a JWKS-verifiable app-only token with the expected `aud`/`roles`/`sub`.
 
